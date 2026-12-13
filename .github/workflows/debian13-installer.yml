@@ -50,6 +50,9 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: debian:13
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 90
 
     steps:
@@ -146,6 +149,9 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: debian:13
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
 
     steps:
