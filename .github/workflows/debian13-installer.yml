@@ -1,0 +1,209 @@
+name: Debian 13 Installer
+
+on:
+  push:
+    branches:
+      - debian13-wayland-installer
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare_daily_dictionary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Prepare daily dictionary
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          $ErrorActionPreference = "Stop"
+          ./tools/dictionary/prepare_daily_dictionary.ps1
+
+      - name: Upload daily dictionary
+        uses: actions/upload-artifact@v6
+        with:
+          name: daily-dictionary
+          path: |
+            src/data/dictionary_koyasi/generated/**
+            dist/dictionary/**
+          if-no-files-found: error
+
+  build_debian13_deb:
+    needs: prepare_daily_dictionary
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Download daily dictionary
+        uses: actions/download-artifact@v6
+        with:
+          name: daily-dictionary
+          path: .
+
+      - name: Install Debian 13 build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            g++ \
+            python3 \
+            pkg-config \
+            libibus-1.0-dev \
+            qt6-base-dev \
+            dpkg-dev \
+            curl \
+            ca-certificates \
+            git \
+            zip \
+            unzip \
+            binutils \
+            file
+
+      - name: Install pinned Bazelisk
+        env:
+          BAZELISK_VERSION: v1.31.0
+          BAZELISK_SHA256: 37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1
+        run: |
+          set -euo pipefail
+          url="https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64"
+          curl -fsSL --retry 3 -o /usr/local/bin/bazelisk "${url}"
+          echo "${BAZELISK_SHA256}  /usr/local/bin/bazelisk" | sha256sum -c -
+          chmod 0755 /usr/local/bin/bazelisk
+          ln -sf /usr/local/bin/bazelisk /usr/local/bin/bazel
+          bazelisk version
+
+      - name: Check offline source contract
+        run: python3 tools/check_no_network_symbols.py
+
+      - name: Run Debian 13 packaging unit tests
+        run: python3 -m unittest discover -s packaging/debian13/tests -v
+
+      - name: Build Mozkey Linux package
+        working-directory: ./src
+        env:
+          ANDROID_NDK_HOME: ""
+        run: |
+          bazelisk build --config=oss_linux --config=release_build //:package
+
+      - name: Build Debian 13 .deb package
+        run: |
+          python3 packaging/debian13/build_deb.py \
+            --mozc-zip src/bazel-bin/unix/mozc.zip \
+            --output-dir dist/debian13
+
+      - name: Verify Debian 13 .deb package
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(dist/debian13/mozkey_*.deb)
+          if [ "${#debs[@]}" -ne 1 ]; then
+            echo "Expected exactly one .deb in dist/debian13, found ${#debs[@]}" >&2
+            exit 1
+          fi
+          deb="${debs[0]}"
+          python3 packaging/debian13/verify_deb.py \
+            --mode package \
+            --deb "${deb}" \
+            --sha256 "${deb}.sha256" \
+            --require-elf
+
+      - name: Upload Debian 13 installer artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: debian13-installer
+          path: dist/debian13/*
+          if-no-files-found: error
+
+  verify_clean_debian13_install:
+    needs: build_debian13_deb
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout verification scripts
+        uses: actions/checkout@v6
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Download Debian 13 installer artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: debian13-installer
+          path: dist/debian13
+
+      - name: Verify SHA-256 checksum
+        run: |
+          set -euo pipefail
+          (cd dist/debian13 && sha256sum -c mozkey_*.deb.sha256)
+
+      - name: Install minimal runtime test harness and mozkey .deb
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(dist/debian13/mozkey_*.deb)
+          if [ "${#debs[@]}" -ne 1 ]; then
+            echo "Expected exactly one .deb in dist/debian13, found ${#debs[@]}" >&2
+            exit 1
+          fi
+          apt-get update
+          apt-get install -y --no-install-recommends dbus ibus python3 binutils
+          apt-get install -y "./${debs[0]}"
+
+      - name: Verify live Debian 13 installation
+        run: python3 packaging/debian13/verify_deb.py --mode installed
+
+      - name: Verify coexistence with Debian ibus-mozc
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          apt-get install -y --no-install-recommends ibus-mozc
+          test "$(dpkg-query -W -f='${Status}' mozkey)" = "install ok installed"
+          test "$(dpkg-query -W -f='${Status}' ibus-mozc)" = "install ok installed"
+
+      - name: Verify reinstall, uninstall, and clean purge
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(dist/debian13/mozkey_*.deb)
+          apt-get install --reinstall -y "./${debs[0]}"
+          apt-get remove -y mozkey
+          apt-get purge -y mozkey
+          test ! -e /usr/lib/mozkey
+          test ! -e /usr/lib/ibus-mozkey
+          test ! -e /usr/share/ibus/component/mozkey.xml
+          test "$(dpkg-query -W -f='${Status}' ibus-mozc)" = "install ok installed"

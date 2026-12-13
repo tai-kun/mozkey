@@ -1,0 +1,18 @@
+Package: mozkey
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: @ARCH@
+Maintainer: Mozkey Contributors <noreply@github.com>
+Homepage: https://github.com/koyasi777/mozkey
+Installed-Size: @INSTALLED_SIZE@
+Depends: @DEPENDS@
+Recommends: xwayland
+Description: Mozkey Japanese input method for IBus
+ Mozkey is a Japanese input method built on Mozc for Linux (IBus) with
+ isolated installation paths and runtime configuration so it can coexist
+ cleanly alongside ibus-mozc.
+ .
+ This package provides the IBus engine, conversion server, Qt6 configuration
+ and dictionary tools, and candidate window renderer for Debian 13 (Wayland
+ and X11).
