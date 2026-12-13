@@ -108,7 +108,7 @@ class ScopedUserProfileForZenzFeedbackStoreTest {
   std::wstring profile_dir_;
 };
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(__linux__)
 
 class ScopedUserProfileForZenzFeedbackStoreTest {
  public:
@@ -141,9 +141,9 @@ class ScopedUserProfileForZenzFeedbackStoreTest {
   TempDirectory profile_dir_;
 };
 
-#endif  // defined(_WIN32) || defined(__APPLE__)
+#endif  // defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 
 // Unlike the existing per-test fixture, this guard permits switching between
 // independently allocated directories while restoring the original profile
@@ -1205,14 +1205,14 @@ TEST(ZenzFeedbackStoreTest, ThresholdCanBeDisabledOrChangedWithoutDataLoss) {
   EXPECT_EQ(store.GetRankedCandidates("はし", "empty", policy).size(), 1);
 }
 
-#else  // defined(_WIN32) || defined(__APPLE__)
+#else  // defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 
 TEST(ZenzFeedbackStoreTest, SkippedOnUnsupportedPlatform) {
-  GTEST_SKIP()
-      << "ZenzFeedbackStore persistence is supported on Windows and macOS.";
+  GTEST_SKIP() << "ZenzFeedbackStore persistence is supported on Windows, "
+                  "macOS, and Linux.";
 }
 
-#endif  // defined(_WIN32) || defined(__APPLE__)
+#endif  // defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 
 }  // namespace
 }  // namespace session
