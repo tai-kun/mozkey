@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,12 @@ VALID_MOZKEY_XML = """<component>
 </component>
 """
 
+VALID_LLAMA_SERVER_BYTES = (
+    b"\x7fELFfake-llama-server "
+    b"gpt2-small-japanese-char "
+    b"--mozkey-zenz-dual-liveness-v1\n"
+)
+
 
 def build_test_deb(
     root: Path,
@@ -43,6 +51,9 @@ def build_test_deb(
     omit_paths: set[str] | None = None,
     mode_overrides: dict[str, int] | None = None,
     root_owner_group: bool = True,
+    include_zenz: bool = False,
+    zenz_model_bytes: bytes = b"GGUF-synthetic-zenz-model",
+    llama_server_bytes: bytes = b"#!/bin/sh\nexit 0\n",
 ) -> Path:
     staging = root / "staging"
     debian_dir = staging / "DEBIAN"
@@ -74,6 +85,42 @@ def build_test_deb(
         ),
         "usr/share/doc/mozkey/copyright": (b"BSD-3-Clause\n", 0o644),
     }
+
+    if include_zenz:
+        files.update(
+            {
+                "usr/lib/mozkey/ZenzRuntime/mozc_zenz_launcher": (
+                    b"#!/bin/sh\nexit 0\n",
+                    0o755,
+                ),
+                "usr/lib/mozkey/ZenzRuntime/mozc_zenz_scorer": (
+                    b"#!/bin/sh\nexit 0\n",
+                    0o755,
+                ),
+                "usr/lib/mozkey/ZenzRuntime/mozc_zenz_guard": (
+                    b"#!/bin/sh\nexit 0\n",
+                    0o755,
+                ),
+                "usr/lib/mozkey/ZenzRuntime/llama-server": (
+                    llama_server_bytes,
+                    0o755,
+                ),
+                "usr/lib/mozkey/ZenzRuntime/models/zenz-v3.2-small-Q5_K_M.gguf": (
+                    zenz_model_bytes,
+                    0o644,
+                ),
+                "usr/share/doc/mozkey/zenz/Apache-2.0.txt": (b"Apache-2.0\n", 0o644),
+                "usr/share/doc/mozkey/zenz/llama.cpp-MIT.txt": (b"MIT\n", 0o644),
+                "usr/share/doc/mozkey/zenz/zenz-v3.2-small-gguf.txt": (
+                    b"zenz-v3.2-small-gguf\n",
+                    0o644,
+                ),
+                "usr/share/doc/mozkey/zenz/THIRD_PARTY_NOTICES.md": (
+                    b"# Notices\n",
+                    0o644,
+                ),
+            }
+        )
 
     if omit_paths:
         for rel in omit_paths:
@@ -108,6 +155,16 @@ def write_sha256(deb_path: Path, digest_override: str | None = None) -> Path:
     sha_path = deb_path.with_suffix(".deb.sha256")
     sha_path.write_text(f"{digest}  {deb_path.name}\n", encoding="utf-8")
     return sha_path
+
+
+def write_zenz_lock_json(root: Path, model_bytes: bytes) -> Path:
+    lock_path = root / "llama_runtime.lock.json"
+    digest = hashlib.sha256(model_bytes).hexdigest().upper()
+    lock_path.write_text(
+        json.dumps({"schema_version": 1, "model": {"sha256": digest}}),
+        encoding="utf-8",
+    )
+    return lock_path
 
 
 class TestVerifyDebPackage(unittest.TestCase):
@@ -343,6 +400,304 @@ class TestVerifyDebPackage(unittest.TestCase):
         missing_jp = "<engines><engine><name>mozc-jp</name></engine></engines>"
         with self.assertRaisesRegex(verify_deb.VerificationError, "mozkey-jp"):
             verify_deb.validate_ibus_engines_xml(missing_jp)
+
+    def test_require_zenz_package_passes_with_matching_lock_and_skip_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_bytes = b"GGUF-zenz-v3.2-small-test-payload"
+            lock_path = write_zenz_lock_json(root, model_bytes)
+            deb_path = build_test_deb(
+                root,
+                version=f"{self.expected_version}-1~deb13u1",
+                include_zenz=True,
+                zenz_model_bytes=model_bytes,
+            )
+
+            rc = verify_deb.main(
+                [
+                    "--mode",
+                    "package",
+                    "--deb",
+                    str(deb_path),
+                    "--version-bzl",
+                    str(self.version_bzl),
+                    "--require-zenz",
+                    "--zenz-lock-json",
+                    str(lock_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            rc_skip = verify_deb.main(
+                [
+                    "--mode",
+                    "package",
+                    "--deb",
+                    str(deb_path),
+                    "--version-bzl",
+                    str(self.version_bzl),
+                    "--require-zenz",
+                    "--skip-zenz-model-hash",
+                ]
+            )
+            self.assertEqual(rc_skip, 0)
+
+    def test_require_zenz_missing_binary_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deb_path = build_test_deb(
+                root,
+                version=f"{self.expected_version}-1~deb13u1",
+                include_zenz=True,
+                omit_paths={"usr/lib/mozkey/ZenzRuntime/mozc_zenz_guard"},
+            )
+            with self.assertRaisesRegex(
+                verify_deb.VerificationError, "Missing required Zenz binary"
+            ):
+                verify_deb.verify_package_mode(
+                    deb_path,
+                    sha256_path=None,
+                    expected_version=self.expected_version,
+                    no_network_strings_script=self.strings_script,
+                    require_elf=False,
+                    require_zenz=True,
+                    skip_zenz_model_hash=True,
+                )
+
+    def test_require_zenz_missing_model_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deb_path = build_test_deb(
+                root,
+                version=f"{self.expected_version}-1~deb13u1",
+                include_zenz=True,
+                omit_paths={
+                    "usr/lib/mozkey/ZenzRuntime/models/zenz-v3.2-small-Q5_K_M.gguf"
+                },
+            )
+            with self.assertRaisesRegex(
+                verify_deb.VerificationError, "Missing required Zenz model"
+            ):
+                verify_deb.verify_package_mode(
+                    deb_path,
+                    sha256_path=None,
+                    expected_version=self.expected_version,
+                    no_network_strings_script=self.strings_script,
+                    require_elf=False,
+                    require_zenz=True,
+                    skip_zenz_model_hash=True,
+                )
+
+    def test_require_zenz_model_sha256_mismatch_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_path = write_zenz_lock_json(root, b"expected-model-bytes")
+            deb_path = build_test_deb(
+                root,
+                version=f"{self.expected_version}-1~deb13u1",
+                include_zenz=True,
+                zenz_model_bytes=b"corrupted-model-bytes",
+            )
+            with self.assertRaisesRegex(
+                verify_deb.VerificationError, "Zenz model SHA-256 mismatch"
+            ):
+                verify_deb.verify_package_mode(
+                    deb_path,
+                    sha256_path=None,
+                    expected_version=self.expected_version,
+                    no_network_strings_script=self.strings_script,
+                    require_elf=False,
+                    require_zenz=True,
+                    zenz_lock_json=lock_path,
+                    skip_zenz_model_hash=False,
+                )
+
+    def test_require_zenz_missing_llama_server_markers_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_llama = root / "llama-server-good"
+            good_llama.write_bytes(VALID_LLAMA_SERVER_BYTES)
+            verify_deb.check_llama_server_markers(good_llama)
+
+            bad_llama = root / "llama-server-bad"
+            bad_llama.write_bytes(b"\x7fELFfake-llama-server gpt2-small-japanese-char\n")
+            with self.assertRaisesRegex(
+                verify_deb.VerificationError, "--mozkey-zenz-dual-liveness-v1"
+            ):
+                verify_deb.check_llama_server_markers(bad_llama)
+
+            deb_path = build_test_deb(
+                root,
+                version=f"{self.expected_version}-1~deb13u1",
+                include_zenz=True,
+                llama_server_bytes=b"\x7fELFmissing-markers",
+            )
+            real_run_cmd = verify_deb.run_cmd
+
+            def fake_run_cmd(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd and cmd[0] == "readelf":
+                    return subprocess.CompletedProcess(
+                        args=cmd,
+                        returncode=0,
+                        stdout=" 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n",
+                        stderr="",
+                    )
+                return real_run_cmd(cmd, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch.object(verify_deb, "run_cmd", side_effect=fake_run_cmd):
+                with self.assertRaisesRegex(
+                    verify_deb.VerificationError, "missing required patch markers"
+                ):
+                    verify_deb.verify_package_mode(
+                        deb_path,
+                        sha256_path=None,
+                        expected_version=self.expected_version,
+                        no_network_strings_script=self.strings_script,
+                        require_elf=False,
+                        require_zenz=True,
+                        skip_zenz_model_hash=True,
+                    )
+
+    def test_require_zenz_missing_license_docs_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deb_path = build_test_deb(
+                root,
+                version=f"{self.expected_version}-1~deb13u1",
+                include_zenz=True,
+                omit_paths={"usr/share/doc/mozkey/zenz/THIRD_PARTY_NOTICES.md"},
+            )
+            with self.assertRaisesRegex(
+                verify_deb.VerificationError, "Missing required Zenz license docs"
+            ):
+                verify_deb.verify_package_mode(
+                    deb_path,
+                    sha256_path=None,
+                    expected_version=self.expected_version,
+                    no_network_strings_script=self.strings_script,
+                    require_elf=False,
+                    require_zenz=True,
+                    skip_zenz_model_hash=True,
+                )
+
+    def test_zenz_wire_protocol_round_trip(self) -> None:
+        prompt = verify_deb.ZENZ_TEST_PROMPT
+        encoded = verify_deb.encode_zenz_request(
+            prompt, generation=7, timeout_msec=30000, max_output_chars=32
+        )
+        self.assertEqual(len(encoded), 24 + len(prompt.encode("utf-8")))
+        magic, version, kind, generation, timeout_msec, max_chars, prompt_size = (
+            struct.unpack("<IHHIIII", encoded[:24])
+        )
+        self.assertEqual(magic, 0x315A4E5A)
+        self.assertEqual(version, 1)
+        self.assertEqual(kind, 1)
+        self.assertEqual(generation, 7)
+        self.assertEqual(timeout_msec, 30000)
+        self.assertEqual(max_chars, 32)
+        self.assertEqual(prompt_size, len(prompt.encode("utf-8")))
+        self.assertEqual(encoded[24:].decode("utf-8"), prompt)
+
+        value_bytes = "テスト".encode("utf-8")
+        debug_bytes = b"ok"
+        resp_header = struct.pack(
+            "<IHHIIIII",
+            0x315A4E5A,
+            1,
+            2,
+            7,
+            0,
+            42,
+            len(value_bytes),
+            len(debug_bytes),
+        )
+        decoded = verify_deb.decode_zenz_response(
+            resp_header + value_bytes + debug_bytes, expected_generation=7
+        )
+        self.assertEqual(decoded["generation"], 7)
+        self.assertEqual(decoded["status"], 0)
+        self.assertEqual(decoded["latency_msec"], 42)
+        self.assertEqual(decoded["value"], "テスト")
+        self.assertEqual(decoded["debug"], "ok")
+
+        with self.assertRaisesRegex(verify_deb.VerificationError, "generation mismatch"):
+            verify_deb.decode_zenz_response(
+                resp_header + value_bytes + debug_bytes, expected_generation=8
+            )
+
+        error_header = struct.pack(
+            "<IHHIIIII", 0x315A4E5A, 1, 2, 7, 1, 10, 0, len(b"backend_error")
+        )
+        with self.assertRaisesRegex(verify_deb.VerificationError, "status=1"):
+            verify_deb.decode_zenz_response(
+                error_header + b"backend_error", expected_generation=7
+            )
+
+    def test_proc_net_tcp_loopback_audit(self) -> None:
+        header = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "
+            "retrnsmt   uid  timeout inode\n"
+        )
+        # 127.0.0.1:43210 (0xA8CA) LISTEN, plus established loopback connection
+        valid_tcp = (
+            header
+            + "   0: 0100007F:A8CA 00000000:0000 0A 00000000:00000000 00:00000000 00000000 65534 0 10001 1\n"
+            + "   1: 0100007F:C350 0100007F:A8CA 01 00000000:00000000 00:00000000 00000000 65534 0 10002 1\n"
+        )
+        entries = verify_deb.parse_proc_net_tcp(valid_tcp, ipv6=False)
+        ports = verify_deb.audit_zenz_tcp_sockets(
+            entries, llama_inodes={"10001"}, all_zenz_inodes={"10001", "10002"}
+        )
+        self.assertEqual(ports, [43210])
+
+        # Reject 0.0.0.0 wildcard bind
+        wildcard_tcp = (
+            header
+            + "   0: 00000000:A8CA 00000000:0000 0A 00000000:00000000 00:00000000 00000000 65534 0 20001 1\n"
+        )
+        with self.assertRaisesRegex(verify_deb.VerificationError, "non-loopback"):
+            verify_deb.audit_zenz_tcp_sockets(
+                verify_deb.parse_proc_net_tcp(wildcard_tcp, ipv6=False),
+                llama_inodes={"20001"},
+                all_zenz_inodes={"20001"},
+            )
+
+        # Reject external IP connection (8.8.8.8 = 08080808)
+        external_tcp = (
+            header
+            + "   0: 0100007F:A8CA 00000000:0000 0A 00000000:00000000 00:00000000 00000000 65534 0 30001 1\n"
+            + "   1: 0100007F:C351 08080808:01BB 01 00000000:00000000 00:00000000 00000000 65534 0 30002 1\n"
+        )
+        with self.assertRaisesRegex(verify_deb.VerificationError, "non-loopback"):
+            verify_deb.audit_zenz_tcp_sockets(
+                verify_deb.parse_proc_net_tcp(external_tcp, ipv6=False),
+                llama_inodes={"30001"},
+                all_zenz_inodes={"30001", "30002"},
+            )
+
+        # Reject fixed port 18080 (0x46A0) on llama-server
+        fixed_port_tcp = (
+            header
+            + "   0: 0100007F:46A0 00000000:0000 0A 00000000:00000000 00:00000000 00000000 65534 0 40001 1\n"
+        )
+        with self.assertRaisesRegex(verify_deb.VerificationError, "18080"):
+            verify_deb.audit_zenz_tcp_sockets(
+                verify_deb.parse_proc_net_tcp(fixed_port_tcp, ipv6=False),
+                llama_inodes={"40001"},
+                all_zenz_inodes={"40001"},
+            )
+
+        # Reject IPv6 wildcard :: bind
+        wildcard_tcp6 = (
+            header
+            + "   0: 00000000000000000000000000000000:A8CA 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 65534 0 50001 1\n"
+        )
+        with self.assertRaisesRegex(verify_deb.VerificationError, "non-loopback"):
+            verify_deb.audit_zenz_tcp_sockets(
+                verify_deb.parse_proc_net_tcp(wildcard_tcp6, ipv6=True),
+                llama_inodes={"50001"},
+                all_zenz_inodes={"50001"},
+            )
 
 
 if __name__ == "__main__":

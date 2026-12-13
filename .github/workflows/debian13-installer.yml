@@ -45,8 +45,56 @@ jobs:
             dist/dictionary/**
           if-no-files-found: error
 
+  build_zenz_runtime:
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Install Zenz runtime build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            git \
+            curl \
+            ca-certificates \
+            python3 \
+            binutils
+
+      - name: Verify Linux dual-liveness patch contract
+        run: python3 src/unix/zenz_runtime/verify_linux_dual_liveness.py
+
+      - name: Build patched llama-server and download verified Zenz GGUF model
+        run: |
+          python3 packaging/debian13/build_zenz_runtime.py \
+            --output-dir dist/zenz_runtime
+
+      - name: Upload Zenz runtime artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: zenz-runtime-debian13
+          path: dist/zenz_runtime/**
+          if-no-files-found: error
+
   build_debian13_deb:
-    needs: prepare_daily_dictionary
+    needs:
+      - prepare_daily_dictionary
+      - build_zenz_runtime
     runs-on: ubuntu-24.04
     container:
       image: debian:13
@@ -67,6 +115,15 @@ jobs:
         with:
           name: daily-dictionary
           path: .
+
+      - name: Download Zenz runtime artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: zenz-runtime-debian13
+          path: dist/zenz_runtime
+
+      - name: Restore execute permission on downloaded llama-server
+        run: chmod 0755 dist/zenz_runtime/llama-server
 
       - name: Install Debian 13 build dependencies
         env:
@@ -108,17 +165,43 @@ jobs:
       - name: Run Debian 13 packaging unit tests
         run: python3 -m unittest discover -s packaging/debian13/tests -v
 
-      - name: Build Mozkey Linux package
+      - name: Run Bazel Linux Zenz unit tests
         working-directory: ./src
         env:
           ANDROID_NDK_HOME: ""
         run: |
-          bazelisk build --config=oss_linux --config=release_build //:package
+          bazelisk test --config=oss_linux -c dbg \
+            //session:zenz_feedback_store_test \
+            //zenz:zenz_unix_socket_path_test \
+            //zenz:zenz_wire_protocol_test \
+            //zenz_scorer:linux_inference_threads_test \
+            --test_output=errors
+
+      - name: Build Mozkey Linux package and Zenz runtime helpers
+        working-directory: ./src
+        env:
+          ANDROID_NDK_HOME: ""
+        run: |
+          bazelisk build --config=oss_linux --config=release_build \
+            //:package \
+            //zenz_scorer:mozc_zenz_launcher \
+            //zenz_scorer:mozc_zenz_scorer \
+            //zenz_scorer:mozc_zenz_guard
+
+      - name: Stage Zenz helper binaries into zenz_runtime directory
+        run: |
+          set -euo pipefail
+          install -m 0755 \
+            src/bazel-bin/zenz_scorer/mozc_zenz_launcher \
+            src/bazel-bin/zenz_scorer/mozc_zenz_scorer \
+            src/bazel-bin/zenz_scorer/mozc_zenz_guard \
+            dist/zenz_runtime/
 
       - name: Build Debian 13 .deb package
         run: |
           python3 packaging/debian13/build_deb.py \
             --mozc-zip src/bazel-bin/unix/mozc.zip \
+            --zenz-runtime-dir dist/zenz_runtime \
             --output-dir dist/debian13
 
       - name: Verify Debian 13 .deb package
@@ -135,7 +218,8 @@ jobs:
             --mode package \
             --deb "${deb}" \
             --sha256 "${deb}.sha256" \
-            --require-elf
+            --require-elf \
+            --require-zenz
 
       - name: Upload Debian 13 installer artifact
         uses: actions/upload-artifact@v6
@@ -187,8 +271,8 @@ jobs:
           apt-get install -y --no-install-recommends dbus ibus python3 binutils
           apt-get install -y "./${debs[0]}"
 
-      - name: Verify live Debian 13 installation
-        run: python3 packaging/debian13/verify_deb.py --mode installed
+      - name: Verify live Debian 13 installation with Zenz E2E inference
+        run: python3 packaging/debian13/verify_deb.py --mode installed --require-zenz
 
       - name: Verify coexistence with Debian ibus-mozc
         env:
@@ -209,6 +293,7 @@ jobs:
           apt-get install --reinstall -y "./${debs[0]}"
           apt-get remove -y mozkey
           apt-get purge -y mozkey
+          test ! -e /usr/lib/mozkey/ZenzRuntime
           test ! -e /usr/lib/mozkey
           test ! -e /usr/lib/ibus-mozkey
           test ! -e /usr/share/ibus/component/mozkey.xml

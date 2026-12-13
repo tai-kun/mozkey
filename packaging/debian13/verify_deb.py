@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import pwd
 import re
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,6 +40,42 @@ REQUIRED_PACKAGE_PATHS = REQUIRED_BINARY_PATHS + (
     "/usr/share/doc/mozkey/copyright",
 )
 
+ZENZ_RUNTIME_DIR = "/usr/lib/mozkey/ZenzRuntime"
+ZENZ_LAUNCHER_PATH = f"{ZENZ_RUNTIME_DIR}/mozc_zenz_launcher"
+ZENZ_SCORER_PATH = f"{ZENZ_RUNTIME_DIR}/mozc_zenz_scorer"
+ZENZ_GUARD_PATH = f"{ZENZ_RUNTIME_DIR}/mozc_zenz_guard"
+ZENZ_LLAMA_SERVER_PATH = f"{ZENZ_RUNTIME_DIR}/llama-server"
+
+REQUIRED_ZENZ_BINARY_PATHS = (
+    ZENZ_LAUNCHER_PATH,
+    ZENZ_SCORER_PATH,
+    ZENZ_GUARD_PATH,
+    ZENZ_LLAMA_SERVER_PATH,
+)
+
+ZENZ_MODEL_PATH = f"{ZENZ_RUNTIME_DIR}/models/zenz-v3.2-small-Q5_K_M.gguf"
+
+REQUIRED_ZENZ_DOC_PATHS = (
+    "/usr/share/doc/mozkey/zenz/Apache-2.0.txt",
+    "/usr/share/doc/mozkey/zenz/llama.cpp-MIT.txt",
+    "/usr/share/doc/mozkey/zenz/zenz-v3.2-small-gguf.txt",
+    "/usr/share/doc/mozkey/zenz/THIRD_PARTY_NOTICES.md",
+)
+
+REQUIRED_LLAMA_SERVER_MARKERS = (
+    b"gpt2-small-japanese-char",
+    b"--mozkey-zenz-dual-liveness-v1",
+)
+
+ZENZ_WIRE_MAGIC = 0x315A4E5A  # "ZNZ1"
+ZENZ_WIRE_VERSION = 1
+ZENZ_WIRE_KIND_REQUEST = 1
+ZENZ_WIRE_KIND_RESPONSE = 2
+ZENZ_WIRE_STATUS_OK = 0
+ZENZ_WIRE_REQUEST_HEADER_STRUCT = struct.Struct("<IHHIIII")
+ZENZ_WIRE_RESPONSE_HEADER_STRUCT = struct.Struct("<IHHIIIII")
+ZENZ_TEST_PROMPT = "\uee02\uee00テスト\uee01"
+
 REQUIRED_ICON_DIR_PREFIX = "/usr/share/icons/mozkey/"
 
 FORBIDDEN_COLLISION_PATHS = (
@@ -60,6 +99,8 @@ EXPECTED_IBUS_ENGINE_NAMES = ("mozkey-jp", "mozkey-on", "mozkey-off")
 
 _NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})(?:\s+\*?(.+?))?\s*$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SOCKET_INODE_RE = re.compile(r"^socket:\[(\d+)\]$")
 _VERSION_VAR_RE = re.compile(
     r"^\s*(MOZKEY_RELEASE_VERSION_(?:MAJOR|MINOR|PATCH))\s*=\s*(\d+)\s*$",
     re.MULTILINE,
@@ -80,6 +121,10 @@ class VerificationError(RuntimeError):
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def default_zenz_lock_json() -> Path:
+    return repo_root() / "src" / "zenz_runtime" / "llama_runtime.lock.json"
 
 
 def run_cmd(
@@ -125,6 +170,24 @@ def parse_mozkey_version(version_bzl_path: Path) -> str:
         f"{values['MOZKEY_RELEASE_VERSION_MINOR']}."
         f"{values['MOZKEY_RELEASE_VERSION_PATCH']}"
     )
+
+
+def parse_zenz_model_sha256(lock_json_path: Path) -> str:
+    if not lock_json_path.is_file():
+        raise VerificationError(f"llama_runtime.lock.json not found: {lock_json_path}")
+    try:
+        data = json.loads(lock_json_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise VerificationError(
+            f"Malformed JSON in {lock_json_path}: {exc}"
+        ) from exc
+    model = data.get("model") if isinstance(data, dict) else None
+    sha256_value = model.get("sha256") if isinstance(model, dict) else None
+    if not isinstance(sha256_value, str) or not _HEX64_RE.match(sha256_value.strip()):
+        raise VerificationError(
+            f"Missing or invalid model.sha256 in {lock_json_path}: {sha256_value!r}"
+        )
+    return sha256_value.strip().lower()
 
 
 def extract_upstream_version(deb_version: str) -> str:
@@ -222,18 +285,22 @@ def parse_dpkg_contents(contents_output: str) -> list[dict[str, str]]:
     return entries
 
 
-def check_contents_entries(entries: list[dict[str, str]]) -> None:
+def check_contents_entries(
+    entries: list[dict[str, str]],
+    *,
+    require_zenz: bool = False,
+) -> None:
     if not entries:
         raise VerificationError("Package archive contains no entries")
 
-    paths: set[str] = set()
+    entry_by_path: dict[str, dict[str, str]] = {}
     file_paths: set[str] = set()
 
     for entry in entries:
         perms = entry["perms"]
         owner = entry["owner"]
         path = entry["path"]
-        paths.add(path)
+        entry_by_path[path] = entry
         if perms[0] in ("-", "l"):
             file_paths.add(path)
 
@@ -262,6 +329,41 @@ def check_contents_entries(entries: list[dict[str, str]]) -> None:
         raise VerificationError(
             f"No icon files found under {REQUIRED_ICON_DIR_PREFIX}"
         )
+
+    if require_zenz:
+        for zenz_bin in REQUIRED_ZENZ_BINARY_PATHS:
+            entry = entry_by_path.get(zenz_bin)
+            if entry is None:
+                raise VerificationError(f"Missing required Zenz binary in package: {zenz_bin}")
+            perms = entry["perms"]
+            if perms[0] != "-":
+                raise VerificationError(
+                    f"Zenz binary must be a regular file (no symlinks): {zenz_bin} ({perms})"
+                )
+            if perms != "-rwxr-xr-x":
+                raise VerificationError(
+                    f"Zenz binary must have 0755 permissions: {zenz_bin} ({perms})"
+                )
+
+        model_entry = entry_by_path.get(ZENZ_MODEL_PATH)
+        if model_entry is None:
+            raise VerificationError(f"Missing required Zenz model in package: {ZENZ_MODEL_PATH}")
+        if model_entry["perms"] != "-rw-r--r--":
+            raise VerificationError(
+                f"Zenz model must be a regular 0644 file: {ZENZ_MODEL_PATH} ({model_entry['perms']})"
+            )
+
+        missing_docs = [p for p in REQUIRED_ZENZ_DOC_PATHS if p not in entry_by_path]
+        if missing_docs:
+            raise VerificationError(
+                "Missing required Zenz license docs in package: " + ", ".join(missing_docs)
+            )
+        for doc_path in REQUIRED_ZENZ_DOC_PATHS:
+            doc_perms = entry_by_path[doc_path]["perms"]
+            if doc_perms != "-rw-r--r--":
+                raise VerificationError(
+                    f"Zenz license doc must be a regular 0644 file: {doc_path} ({doc_perms})"
+                )
 
 
 def validate_mozkey_xml_text(xml_text: str, source_label: str = "mozkey.xml") -> None:
@@ -341,6 +443,40 @@ def check_elf_dt_needed(binary_path: Path) -> list[str]:
     return needed
 
 
+def check_llama_server_markers(binary_path: Path) -> None:
+    if not binary_path.is_file():
+        raise VerificationError(f"llama-server binary not found: {binary_path}")
+    data = binary_path.read_bytes()
+    missing = [
+        marker.decode("ascii")
+        for marker in REQUIRED_LLAMA_SERVER_MARKERS
+        if marker not in data
+    ]
+    if missing:
+        raise VerificationError(
+            f"llama-server missing required patch markers ({binary_path}): {', '.join(missing)}"
+        )
+
+
+def verify_zenz_model_file(
+    model_path: Path,
+    *,
+    lock_json_path: Path,
+    skip_hash: bool = False,
+) -> None:
+    if not model_path.is_file() or model_path.is_symlink():
+        raise VerificationError(f"Zenz GGUF model missing or symlink: {model_path}")
+    if skip_hash:
+        return
+    expected_sha = parse_zenz_model_sha256(lock_json_path)
+    actual_sha = compute_sha256(model_path)
+    if actual_sha != expected_sha:
+        raise VerificationError(
+            f"Zenz model SHA-256 mismatch for {model_path.name}: "
+            f"expected {expected_sha}, got {actual_sha}"
+        )
+
+
 def check_no_network_strings(binary_paths: list[Path], script_path: Path) -> None:
     if not script_path.is_file():
         raise VerificationError(f"check_no_network_strings.py not found: {script_path}")
@@ -375,9 +511,14 @@ def verify_package_mode(
     expected_version: str,
     no_network_strings_script: Path,
     require_elf: bool,
+    require_zenz: bool = False,
+    zenz_lock_json: Path | None = None,
+    skip_zenz_model_hash: bool = False,
 ) -> None:
     if not deb_path.is_file():
         raise VerificationError(f".deb package not found: {deb_path}")
+
+    lock_json_path = zenz_lock_json if zenz_lock_json is not None else default_zenz_lock_json()
 
     if sha256_path is not None:
         verify_sha256_file(deb_path, sha256_path)
@@ -409,7 +550,7 @@ def verify_package_mode(
             f"dpkg-deb --contents failed for {deb_path}: {contents_proc.stderr.strip()}"
         )
     entries = parse_dpkg_contents(contents_proc.stdout)
-    check_contents_entries(entries)
+    check_contents_entries(entries, require_zenz=require_zenz)
     print(f"[OK] Archive contents verified ({len(entries)} entries, zero ibus-mozc collisions)")
 
     with tempfile.TemporaryDirectory(prefix="mozkey-verify-deb-") as tmp:
@@ -427,7 +568,23 @@ def verify_package_mode(
         validate_mozkey_xml_file(xml_path)
         print("[OK] mozkey.xml validated")
 
-        extracted_binaries = [extract_dir / p.lstrip("/") for p in REQUIRED_BINARY_PATHS]
+        if require_zenz:
+            extracted_model = extract_dir / ZENZ_MODEL_PATH.lstrip("/")
+            verify_zenz_model_file(
+                extracted_model,
+                lock_json_path=lock_json_path,
+                skip_hash=skip_zenz_model_hash,
+            )
+            if skip_zenz_model_hash:
+                print("[SKIP] Zenz model SHA-256 check skipped (--skip-zenz-model-hash)")
+            else:
+                print(f"[OK] Zenz model SHA-256 verified: {extracted_model.name}")
+
+        target_binary_paths = list(REQUIRED_BINARY_PATHS)
+        if require_zenz:
+            target_binary_paths.extend(REQUIRED_ZENZ_BINARY_PATHS)
+
+        extracted_binaries = [extract_dir / p.lstrip("/") for p in target_binary_paths]
         elf_binaries = [p for p in extracted_binaries if is_elf_binary(p)]
         if require_elf and len(elf_binaries) != len(extracted_binaries):
             non_elf = [
@@ -443,10 +600,525 @@ def verify_package_mode(
             for binary in elf_binaries:
                 check_elf_dt_needed(binary)
             print(f"[OK] ELF DT_NEEDED offline check passed ({len(elf_binaries)} binaries)")
+            if require_zenz:
+                extracted_llama = extract_dir / ZENZ_LLAMA_SERVER_PATH.lstrip("/")
+                if is_elf_binary(extracted_llama):
+                    check_llama_server_markers(extracted_llama)
+                    print("[OK] llama-server patch markers verified")
             check_no_network_strings(elf_binaries, no_network_strings_script)
             print("[OK] check_no_network_strings.py passed")
         else:
             print("[SKIP] ELF checks skipped (non-ELF fixtures without --require-elf)")
+
+
+def encode_zenz_request(
+    prompt: str,
+    *,
+    generation: int = 1,
+    timeout_msec: int = 30000,
+    max_output_chars: int = 32,
+) -> bytes:
+    prompt_bytes = prompt.encode("utf-8")
+    header = ZENZ_WIRE_REQUEST_HEADER_STRUCT.pack(
+        ZENZ_WIRE_MAGIC,
+        ZENZ_WIRE_VERSION,
+        ZENZ_WIRE_KIND_REQUEST,
+        generation,
+        timeout_msec,
+        max_output_chars,
+        len(prompt_bytes),
+    )
+    return header + prompt_bytes
+
+
+def decode_zenz_response_header(header_bytes: bytes) -> dict[str, int]:
+    if len(header_bytes) != ZENZ_WIRE_RESPONSE_HEADER_STRUCT.size:
+        raise VerificationError(
+            f"Invalid ZNZ1 response header length: expected "
+            f"{ZENZ_WIRE_RESPONSE_HEADER_STRUCT.size}, got {len(header_bytes)}"
+        )
+    (
+        magic,
+        version,
+        kind,
+        generation,
+        status,
+        latency_msec,
+        value_size,
+        debug_size,
+    ) = ZENZ_WIRE_RESPONSE_HEADER_STRUCT.unpack(header_bytes)
+    return {
+        "magic": magic,
+        "version": version,
+        "kind": kind,
+        "generation": generation,
+        "status": status,
+        "latency_msec": latency_msec,
+        "value_size": value_size,
+        "debug_size": debug_size,
+    }
+
+
+def decode_zenz_response(
+    raw_bytes: bytes,
+    *,
+    expected_generation: int,
+) -> dict[str, object]:
+    header_size = ZENZ_WIRE_RESPONSE_HEADER_STRUCT.size
+    if len(raw_bytes) < header_size:
+        raise VerificationError(
+            f"Truncated ZNZ1 response: expected at least {header_size} bytes, got {len(raw_bytes)}"
+        )
+    header = decode_zenz_response_header(raw_bytes[:header_size])
+    if header["magic"] != ZENZ_WIRE_MAGIC:
+        raise VerificationError(
+            f"Invalid ZNZ1 response magic: expected 0x{ZENZ_WIRE_MAGIC:08X}, "
+            f"got 0x{header['magic']:08X}"
+        )
+    if header["version"] != ZENZ_WIRE_VERSION:
+        raise VerificationError(
+            f"Unexpected ZNZ1 response version: expected {ZENZ_WIRE_VERSION}, "
+            f"got {header['version']}"
+        )
+    if header["kind"] != ZENZ_WIRE_KIND_RESPONSE:
+        raise VerificationError(
+            f"Unexpected ZNZ1 response kind: expected {ZENZ_WIRE_KIND_RESPONSE}, "
+            f"got {header['kind']}"
+        )
+    if header["generation"] != expected_generation:
+        raise VerificationError(
+            f"ZNZ1 response generation mismatch: expected {expected_generation}, "
+            f"got {header['generation']}"
+        )
+
+    value_size = header["value_size"]
+    debug_size = header["debug_size"]
+    expected_total = header_size + value_size + debug_size
+    if len(raw_bytes) < expected_total:
+        raise VerificationError(
+            f"Truncated ZNZ1 response payload: expected {expected_total} bytes, got {len(raw_bytes)}"
+        )
+
+    value_bytes = raw_bytes[header_size : header_size + value_size]
+    debug_bytes = raw_bytes[header_size + value_size : expected_total]
+    try:
+        value = value_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerificationError(f"Invalid UTF-8 in ZNZ1 response value: {exc}") from exc
+    debug = debug_bytes.decode("utf-8", errors="replace")
+
+    if header["status"] != ZENZ_WIRE_STATUS_OK:
+        raise VerificationError(
+            f"ZNZ1 inference failed with status={header['status']} "
+            f"(latency_msec={header['latency_msec']}, debug={debug!r})"
+        )
+
+    return {
+        "generation": header["generation"],
+        "status": header["status"],
+        "latency_msec": header["latency_msec"],
+        "value": value,
+        "debug": debug,
+    }
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise VerificationError(
+                f"Unexpected EOF while reading {size} bytes from Zenz scorer socket "
+                f"({size - remaining} bytes received)"
+            )
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def send_zenz_inference_request(
+    socket_path: Path,
+    prompt: str = ZENZ_TEST_PROMPT,
+    *,
+    generation: int = 1,
+    timeout_msec: int = 30000,
+    max_output_chars: int = 32,
+) -> dict[str, object]:
+    payload = encode_zenz_request(
+        prompt,
+        generation=generation,
+        timeout_msec=timeout_msec,
+        max_output_chars=max_output_chars,
+    )
+    sock_timeout = (timeout_msec / 1000.0) + 10.0
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(sock_timeout)
+        sock.connect(str(socket_path))
+        sock.sendall(payload)
+        header_bytes = _recv_exact(sock, ZENZ_WIRE_RESPONSE_HEADER_STRUCT.size)
+        header = decode_zenz_response_header(header_bytes)
+        body_size = header["value_size"] + header["debug_size"]
+        body_bytes = _recv_exact(sock, body_size) if body_size > 0 else b""
+    return decode_zenz_response(header_bytes + body_bytes, expected_generation=generation)
+
+
+def parse_proc_net_tcp(content: str, *, ipv6: bool = False) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    expected_ip_len = 32 if ipv6 else 8
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("sl "):
+            continue
+        parts = line.split()
+        if len(parts) < 10:
+            continue
+        local_addr = parts[1]
+        rem_addr = parts[2]
+        state = parts[3].upper()
+        inode = parts[9]
+        if ":" not in local_addr or ":" not in rem_addr:
+            continue
+        local_ip_hex, local_port_hex = local_addr.split(":", 1)
+        rem_ip_hex, rem_port_hex = rem_addr.split(":", 1)
+        if len(local_ip_hex) != expected_ip_len or len(rem_ip_hex) != expected_ip_len:
+            continue
+        entries.append(
+            {
+                "local_ip_hex": local_ip_hex.upper(),
+                "local_port": int(local_port_hex, 16),
+                "rem_ip_hex": rem_ip_hex.upper(),
+                "rem_port": int(rem_port_hex, 16),
+                "state": state,
+                "inode": inode,
+                "ipv6": ipv6,
+            }
+        )
+    return entries
+
+
+def is_loopback_hex_ip(hex_ip: str, *, ipv6: bool = False) -> bool:
+    normalized = hex_ip.upper()
+    if not ipv6:
+        return normalized == "0100007F"
+    return normalized in (
+        "00000000000000000000000001000000",  # ::1
+        "0000000000000000FFFF00000100007F",  # ::ffff:127.0.0.1
+    )
+
+
+def audit_zenz_tcp_sockets(
+    tcp_entries: list[dict[str, object]],
+    *,
+    llama_inodes: set[str],
+    all_zenz_inodes: set[str],
+) -> list[int]:
+    llama_listen_ports: list[int] = []
+
+    for entry in tcp_entries:
+        inode = str(entry["inode"])
+        if inode not in all_zenz_inodes:
+            continue
+        ipv6 = bool(entry["ipv6"])
+        local_ip = str(entry["local_ip_hex"]).upper()
+        local_port = int(entry["local_port"])
+        rem_ip = str(entry["rem_ip_hex"]).upper()
+        rem_port = int(entry["rem_port"])
+        state = str(entry["state"]).upper()
+        zero_ip = "0" * (32 if ipv6 else 8)
+
+        if not is_loopback_hex_ip(local_ip, ipv6=ipv6):
+            raise VerificationError(
+                f"Zenz process socket bound to non-loopback address: "
+                f"local={local_ip}:{local_port} state={state} ipv6={ipv6}"
+            )
+
+        if rem_port != 0 or rem_ip != zero_ip:
+            if not is_loopback_hex_ip(rem_ip, ipv6=ipv6):
+                raise VerificationError(
+                    f"Zenz process socket connected to non-loopback address: "
+                    f"remote={rem_ip}:{rem_port} state={state} ipv6={ipv6}"
+                )
+
+        if inode in llama_inodes and state == "0A":
+            if ipv6 or local_ip != "0100007F":
+                raise VerificationError(
+                    f"llama-server LISTEN socket must bind strictly to 127.0.0.1: "
+                    f"got {local_ip}:{local_port} (ipv6={ipv6})"
+                )
+            if local_port <= 0 or local_port == 18080:
+                raise VerificationError(
+                    f"llama-server LISTEN socket must use a non-zero ephemeral port "
+                    f"(not 18080): got {local_port}"
+                )
+            llama_listen_ports.append(local_port)
+
+    if not llama_listen_ports:
+        raise VerificationError(
+            "No valid 127.0.0.1 LISTEN socket found for llama-server"
+        )
+    return sorted(set(llama_listen_ports))
+
+
+def _collect_zenz_processes_and_inodes(
+    root_pid: int,
+) -> tuple[dict[int, str], set[str], set[str]]:
+    target_exes = {ZENZ_SCORER_PATH, ZENZ_GUARD_PATH, ZENZ_LLAMA_SERVER_PATH}
+    ppid_map: dict[int, int] = {}
+    exe_map: dict[int, str] = {}
+
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            status_text = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in status_text.splitlines():
+            if line.startswith("PPid:"):
+                try:
+                    ppid_map[pid] = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+                break
+        try:
+            exe_map[pid] = os.readlink(entry / "exe")
+        except OSError:
+            continue
+
+    def is_descendant(pid: int) -> bool:
+        current = pid
+        seen: set[int] = set()
+        while current > 1 and current not in seen:
+            if current == root_pid:
+                return True
+            seen.add(current)
+            current = ppid_map.get(current, 0)
+        return False
+
+    matched_pids: dict[int, str] = {}
+    for pid, exe in exe_map.items():
+        if exe in target_exes and is_descendant(pid):
+            matched_pids[pid] = exe
+
+    # Also match by executable path if a child reparented briefly during startup.
+    if not any(exe == ZENZ_LLAMA_SERVER_PATH for exe in matched_pids.values()):
+        for pid, exe in exe_map.items():
+            if exe in target_exes:
+                matched_pids[pid] = exe
+
+    llama_inodes: set[str] = set()
+    all_zenz_inodes: set[str] = set()
+    for pid, exe in matched_pids.items():
+        fd_dir = Path("/proc") / str(pid) / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        for fd_link in fds:
+            try:
+                target = os.readlink(fd_link)
+            except OSError:
+                continue
+            match = _SOCKET_INODE_RE.match(target)
+            if not match:
+                continue
+            inode = match.group(1)
+            all_zenz_inodes.add(inode)
+            if exe == ZENZ_LLAMA_SERVER_PATH:
+                llama_inodes.add(inode)
+
+    return matched_pids, llama_inodes, all_zenz_inodes
+
+
+def _pid_matches_exe(pid: int, expected_exe: str) -> bool:
+    proc_dir = Path("/proc") / str(pid)
+    if not proc_dir.exists():
+        return False
+    try:
+        actual_exe = os.readlink(proc_dir / "exe")
+    except OSError:
+        return False
+    return actual_exe == expected_exe
+
+
+def _smoke_test_zenz_runtime(
+    env: dict[str, str],
+    uid: int | None,
+    gid: int | None,
+) -> None:
+    runtime_dir = Path(env["XDG_RUNTIME_DIR"])
+    socket_path = runtime_dir / "mozkey-zenz" / "scorer.sock"
+
+    helper_script = (
+        "import os, signal, subprocess, sys\n"
+        "launcher = sys.argv[1]\n"
+        "child = subprocess.Popen([launcher, str(os.getpid())])\n"
+        "print(child.pid, flush=True)\n"
+        "def _handle_term(_signum, _frame):\n"
+        "    try:\n"
+        "        child.terminate()\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    try:\n"
+        "        child.wait(timeout=5)\n"
+        "    except Exception:\n"
+        "        try:\n"
+        "            child.kill()\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, _handle_term)\n"
+        "signal.signal(signal.SIGINT, _handle_term)\n"
+        "sys.exit(child.wait())\n"
+    )
+
+    helper_proc = subprocess.Popen(
+        [sys.executable, "-c", helper_script, ZENZ_LAUNCHER_PATH],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        user=uid,
+        group=gid,
+    )
+
+    tracked_pids: dict[int, str] = {}
+    try:
+        if helper_proc.stdout is None:
+            raise VerificationError("Failed to capture Zenz launcher helper stdout")
+        pid_line = helper_proc.stdout.readline().strip()
+        if not pid_line.isdigit():
+            _, stderr = helper_proc.communicate(timeout=5)
+            raise VerificationError(
+                f"Zenz launcher helper failed to start scorer (stdout={pid_line!r}, "
+                f"stderr={stderr.strip()!r})"
+            )
+        scorer_pid = int(pid_line)
+        tracked_pids[scorer_pid] = ZENZ_SCORER_PATH
+
+        deadline = time.monotonic() + 120.0
+        socket_ready = False
+        while time.monotonic() < deadline:
+            rc = helper_proc.poll()
+            if rc is not None:
+                _, stderr = helper_proc.communicate(timeout=5)
+                raise VerificationError(
+                    f"mozc_zenz_launcher/scorer exited prematurely (rc={rc}): "
+                    f"{stderr.strip()}"
+                )
+            if socket_path.exists():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.settimeout(1.0)
+                        probe.connect(str(socket_path))
+                    socket_ready = True
+                    break
+                except OSError:
+                    pass
+            time.sleep(0.25)
+
+        if not socket_ready:
+            raise VerificationError(
+                f"Timed out after 120s waiting for Zenz scorer socket: {socket_path}"
+            )
+
+        response = send_zenz_inference_request(
+            socket_path,
+            ZENZ_TEST_PROMPT,
+            generation=1,
+            timeout_msec=30000,
+            max_output_chars=32,
+        )
+        value = str(response["value"])
+        if not value.strip():
+            raise VerificationError(
+                f"ZNZ1 inference returned empty output (latency_msec={response['latency_msec']})"
+            )
+        print(
+            f"[OK] Zenz real-model inference passed "
+            f"(status={response['status']}, latency_msec={response['latency_msec']}, "
+            f"output_chars={len(value)})"
+        )
+
+        # Loopback-only socket audit while llama-server is alive (SEC-011, SEC-012).
+        found_pids, llama_inodes, all_zenz_inodes = _collect_zenz_processes_and_inodes(
+            helper_proc.pid
+        )
+        tracked_pids.update(found_pids)
+        llama_pids = [
+            pid for pid, exe in tracked_pids.items() if exe == ZENZ_LLAMA_SERVER_PATH
+        ]
+        if not llama_pids:
+            raise VerificationError(
+                "Could not locate running llama-server process for loopback socket audit"
+            )
+
+        net_proc_root = Path("/proc") / str(llama_pids[0]) / "net"
+        tcp_entries: list[dict[str, object]] = []
+        for fname, is_ipv6 in (("tcp", False), ("tcp6", True)):
+            proc_net_file = net_proc_root / fname
+            if not proc_net_file.is_file():
+                proc_net_file = Path("/proc/net") / fname
+            if proc_net_file.is_file():
+                tcp_entries.extend(
+                    parse_proc_net_tcp(
+                        proc_net_file.read_text(encoding="utf-8", errors="ignore"),
+                        ipv6=is_ipv6,
+                    )
+                )
+
+        listen_ports = audit_zenz_tcp_sockets(
+            tcp_entries,
+            llama_inodes=llama_inodes,
+            all_zenz_inodes=all_zenz_inodes,
+        )
+        ports_str = ", ".join(str(p) for p in listen_ports)
+        print(
+            f"[OK] Zenz loopback-only socket audit passed "
+            f"(llama-server LISTEN on 127.0.0.1:{ports_str})"
+        )
+
+        # Zero-orphan teardown check (SEC-016).
+        helper_proc.send_signal(signal.SIGTERM)
+        try:
+            helper_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            helper_proc.kill()
+            helper_proc.wait(timeout=5)
+
+        teardown_deadline = time.monotonic() + 10.0
+        surviving: dict[int, str] = {}
+        while time.monotonic() < teardown_deadline:
+            surviving = {
+                pid: exe
+                for pid, exe in tracked_pids.items()
+                if _pid_matches_exe(pid, exe)
+            }
+            if not surviving:
+                break
+            time.sleep(0.2)
+
+        if surviving:
+            summary = ", ".join(f"{pid} ({Path(exe).name})" for pid, exe in surviving.items())
+            raise VerificationError(
+                f"Orphan Zenz process(es) survived teardown after 10s: {summary}"
+            )
+        print("[OK] Zenz zero-orphan teardown verified (scorer, guard, llama-server exited)")
+    finally:
+        if helper_proc.poll() is None:
+            helper_proc.kill()
+            try:
+                helper_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for pid, exe in tracked_pids.items():
+            if _pid_matches_exe(pid, exe):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
 
 def _resolve_unprivileged_ids() -> tuple[int | None, int | None]:
@@ -563,7 +1235,15 @@ def validate_ibus_engines_xml(xml_text: str) -> list[str]:
     return names
 
 
-def verify_installed_mode(*, no_network_strings_script: Path) -> None:
+def verify_installed_mode(
+    *,
+    no_network_strings_script: Path,
+    require_zenz: bool = False,
+    zenz_lock_json: Path | None = None,
+    skip_zenz_model_hash: bool = False,
+) -> None:
+    lock_json_path = zenz_lock_json if zenz_lock_json is not None else default_zenz_lock_json()
+
     status_proc = run_cmd(
         ["dpkg-query", "-W", "-f=${Status}\n", EXPECTED_PACKAGE_NAME]
     )
@@ -575,15 +1255,29 @@ def verify_installed_mode(*, no_network_strings_script: Path) -> None:
         )
     print(f"[OK] dpkg status: {status}")
 
-    binary_paths = [Path(p) for p in REQUIRED_BINARY_PATHS]
+    target_binary_paths = list(REQUIRED_BINARY_PATHS)
+    if require_zenz:
+        target_binary_paths.extend(REQUIRED_ZENZ_BINARY_PATHS)
+
+    binary_paths = [Path(p) for p in target_binary_paths]
     for path in binary_paths:
-        if not path.is_file():
-            raise VerificationError(f"Installed binary missing: {path}")
+        if not path.is_file() or path.is_symlink():
+            raise VerificationError(f"Installed binary missing or symlink: {path}")
         if not os.access(path, os.X_OK):
             raise VerificationError(f"Installed binary not executable: {path}")
         _verify_ldd(path)
         check_elf_dt_needed(path)
     print(f"[OK] All {len(binary_paths)} binaries executable with resolved shared libraries")
+
+    if require_zenz:
+        check_llama_server_markers(Path(ZENZ_LLAMA_SERVER_PATH))
+        print("[OK] Installed llama-server patch markers verified")
+        verify_zenz_model_file(
+            Path(ZENZ_MODEL_PATH),
+            lock_json_path=lock_json_path,
+            skip_hash=skip_zenz_model_hash,
+        )
+        print(f"[OK] Installed Zenz model verified: {ZENZ_MODEL_PATH}")
 
     if no_network_strings_script.is_file():
         check_no_network_strings(binary_paths, no_network_strings_script)
@@ -593,7 +1287,7 @@ def verify_installed_mode(*, no_network_strings_script: Path) -> None:
     print("[OK] /usr/share/ibus/component/mozkey.xml validated")
 
     uid, gid = _resolve_unprivileged_ids()
-    with tempfile.TemporaryDirectory(prefix="mozkey-verify-installed-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mozkey-verify-installed-", dir="/tmp") as tmp:
         env = _prepare_isolated_env(Path(tmp), uid, gid)
 
         _smoke_test_mozc_server(env, uid, gid)
@@ -626,7 +1320,7 @@ def verify_installed_mode(*, no_network_strings_script: Path) -> None:
 
         dbus_script = (
             "set -eu\n"
-            "ibus-daemon --daemonize --replace\n"
+            "ibus-daemon --daemonize --replace --panel=disable\n"
             'engines=""\n'
             "for _ in 1 2 3 4 5 6 7 8 9 10; do\n"
             '  if engines="$(ibus list-engine 2>/dev/null)" && [ -n "$engines" ]; then\n'
@@ -658,6 +1352,9 @@ def verify_installed_mode(*, no_network_strings_script: Path) -> None:
                 f"({', '.join(EXPECTED_IBUS_ENGINE_NAMES)}). Output:\n{ibus_proc.stdout}"
             )
         print(f"[OK] ibus list-engine discovered: {', '.join(discovered)}")
+
+        if require_zenz:
+            _smoke_test_zenz_runtime(env, uid, gid)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -700,7 +1397,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--require-elf",
         action="store_true",
-        help="Fail in --mode package if any of the 4 runtime binaries is not a real ELF binary.",
+        help="Fail in --mode package if any runtime binary is not a real ELF binary.",
+    )
+    parser.add_argument(
+        "--require-zenz",
+        action="store_true",
+        help="Verify bundled Zenz runtime binaries, model, docs, and (in installed mode) live inference.",
+    )
+    parser.add_argument(
+        "--zenz-lock-json",
+        type=Path,
+        default=default_zenz_lock_json(),
+        help="Path to src/zenz_runtime/llama_runtime.lock.json for expected model SHA-256.",
+    )
+    parser.add_argument(
+        "--skip-zenz-model-hash",
+        action="store_true",
+        help="Skip Zenz GGUF model SHA-256 verification (for synthetic unit tests only).",
     )
     return parser
 
@@ -724,10 +1437,16 @@ def main(argv: list[str] | None = None) -> int:
                 expected_version=expected_version,
                 no_network_strings_script=args.no_network_strings_script,
                 require_elf=args.require_elf,
+                require_zenz=args.require_zenz,
+                zenz_lock_json=args.zenz_lock_json,
+                skip_zenz_model_hash=args.skip_zenz_model_hash,
             )
         else:
             verify_installed_mode(
                 no_network_strings_script=args.no_network_strings_script,
+                require_zenz=args.require_zenz,
+                zenz_lock_json=args.zenz_lock_json,
+                skip_zenz_model_hash=args.skip_zenz_model_hash,
             )
     except VerificationError as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -38,10 +39,64 @@ BUNDLED_LICENSE_DOCS = (
     ("src/data/installer/SudachiDict-LEGAL.txt", "SudachiDict-LEGAL.txt"),
 )
 
+ZENZ_RUNTIME_STAGE_PREFIX = "usr/lib/mozkey/ZenzRuntime"
+ZENZ_EXECUTABLE_NAMES = (
+    "mozc_zenz_launcher",
+    "mozc_zenz_scorer",
+    "mozc_zenz_guard",
+    "llama-server",
+)
+ZENZ_EXECUTABLES = tuple(
+    f"{ZENZ_RUNTIME_STAGE_PREFIX}/{name}" for name in ZENZ_EXECUTABLE_NAMES
+)
+ZENZ_LICENSE_DOCS = (
+    (
+        "src/mac/installer/zenz_runtime/licenses/Apache-2.0.txt",
+        "Apache-2.0.txt",
+    ),
+    (
+        "src/mac/installer/zenz_runtime/licenses/llama.cpp-MIT.txt",
+        "llama.cpp-MIT.txt",
+    ),
+    (
+        "src/mac/installer/zenz_runtime/licenses/zenz-v3.2-small-gguf.txt",
+        "zenz-v3.2-small-gguf.txt",
+    ),
+    (
+        "src/mac/installer/zenz_runtime/licenses/THIRD_PARTY_NOTICES.md",
+        "THIRD_PARTY_NOTICES.md",
+    ),
+)
+
 BASE_DEPENDS = ("ibus", "qt6-wayland")
 
 _DEBIAN_REVISION_RE = re.compile(r"^[0-9A-Za-z.+~]+$")
 _DEBIAN_ARCH_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def sha256_file(path: Path) -> str:
+  digest = hashlib.sha256()
+  with open(path, "rb") as f:
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+      digest.update(chunk)
+  return digest.hexdigest()
+
+
+def read_zenz_model_metadata(repo_root: Path) -> tuple[str, str]:
+  lock_path = repo_root / "src/zenz_runtime/llama_runtime.lock.json"
+  if not lock_path.is_file():
+    raise FileNotFoundError(f"Zenz runtime lock file not found: {lock_path}")
+  data = json.loads(lock_path.read_text(encoding="utf-8"))
+  model = data.get("model")
+  if not isinstance(model, dict):
+    raise ValueError(f"Missing 'model' section in {lock_path}")
+  model_file = model.get("file")
+  model_sha256 = model.get("sha256")
+  if not isinstance(model_file, str) or not model_file.strip():
+    raise ValueError(f"Missing 'model.file' in {lock_path}")
+  if not isinstance(model_sha256, str) or not model_sha256.strip():
+    raise ValueError(f"Missing 'model.sha256' in {lock_path}")
+  return model_file.strip(), model_sha256.strip()
 
 
 def read_mozkey_version(version_bzl: Path) -> str:
@@ -162,6 +217,83 @@ def validate_and_normalize_payload(stage_dir: Path) -> None:
       os.chmod(fpath, 0o755 if rel in exec_set else 0o644)
 
 
+def stage_zenz_runtime(
+    stage_dir: Path,
+    zenz_runtime_dir: Path,
+    repo_root: Path,
+    skip_model_hash: bool = False,
+) -> None:
+  if not zenz_runtime_dir.is_dir():
+    raise FileNotFoundError(
+        f"Zenz runtime directory not found: {zenz_runtime_dir}"
+    )
+
+  model_file, expected_model_sha256 = read_zenz_model_metadata(repo_root)
+  model_rel = f"models/{model_file}"
+
+  models_src_dir = zenz_runtime_dir / "models"
+  if models_src_dir.is_symlink():
+    raise ValueError(
+        f"Unexpected symlink in Zenz runtime directory: {models_src_dir}"
+    )
+
+  missing: list[str] = []
+  symlinks: list[str] = []
+  for rel in (*ZENZ_EXECUTABLE_NAMES, model_rel):
+    src_path = zenz_runtime_dir / rel
+    if src_path.is_symlink():
+      symlinks.append(rel)
+    elif not src_path.is_file():
+      missing.append(rel)
+
+  if symlinks:
+    raise ValueError(
+        "Unexpected symlinks in --zenz-runtime-dir: " + ", ".join(symlinks)
+    )
+  if missing:
+    raise ValueError(
+        "Missing required Zenz runtime files in --zenz-runtime-dir: "
+        + ", ".join(missing)
+    )
+
+  model_src = zenz_runtime_dir / model_rel
+  if not skip_model_hash:
+    actual_sha256 = sha256_file(model_src)
+    if actual_sha256.lower() != expected_model_sha256.lower():
+      raise ValueError(
+          f"SHA-256 mismatch for Zenz model ({model_src}): "
+          f"expected {expected_model_sha256.lower()}, got {actual_sha256.lower()}"
+      )
+
+  runtime_dst_dir = stage_dir / ZENZ_RUNTIME_STAGE_PREFIX
+  models_dst_dir = runtime_dst_dir / "models"
+  models_dst_dir.mkdir(parents=True, exist_ok=True)
+  os.chmod(runtime_dst_dir, 0o755)
+  os.chmod(models_dst_dir, 0o755)
+
+  for name in ZENZ_EXECUTABLE_NAMES:
+    dst = runtime_dst_dir / name
+    shutil.copyfile(zenz_runtime_dir / name, dst)
+    os.chmod(dst, 0o755)
+
+  model_dst = models_dst_dir / model_file
+  shutil.copyfile(model_src, model_dst)
+  os.chmod(model_dst, 0o644)
+
+  zenz_doc_dir = stage_dir / "usr/share/doc/mozkey/zenz"
+  zenz_doc_dir.mkdir(parents=True, exist_ok=True)
+  os.chmod(zenz_doc_dir, 0o755)
+  for src_rel, dst_name in ZENZ_LICENSE_DOCS:
+    src_path = repo_root / src_rel
+    if not src_path.is_file():
+      raise FileNotFoundError(
+          f"Required Zenz license document not found: {src_path}"
+      )
+    dst_path = zenz_doc_dir / dst_name
+    shutil.copyfile(src_path, dst_path)
+    os.chmod(dst_path, 0o644)
+
+
 def add_desktop_and_doc_files(stage_dir: Path, repo_root: Path) -> None:
   apps_dir = stage_dir / "usr/share/applications"
   apps_dir.mkdir(parents=True, exist_ok=True)
@@ -191,8 +323,15 @@ def add_desktop_and_doc_files(stage_dir: Path, repo_root: Path) -> None:
     os.chmod(dst_path, 0o644)
 
 
-def compute_shlibdeps(stage_dir: Path, arch: str) -> list[str]:
-  binaries = [str(stage_dir / rel) for rel in REQUIRED_EXECUTABLES]
+def compute_shlibdeps(
+    stage_dir: Path,
+    arch: str,
+    include_zenz: bool = False,
+) -> list[str]:
+  rel_binaries = list(REQUIRED_EXECUTABLES)
+  if include_zenz:
+    rel_binaries.extend(ZENZ_EXECUTABLES)
+  binaries = [str(stage_dir / rel) for rel in rel_binaries]
   with tempfile.TemporaryDirectory(prefix="mozkey-shlibdeps-") as tmp:
     work_dir = Path(tmp)
     debian_dir = work_dir / "debian"
@@ -291,9 +430,14 @@ def build_deb(
     version_bzl: Path | None = None,
     repo_root: Path = REPO_ROOT,
     skip_shlibdeps: bool = False,
+    zenz_runtime_dir: Path | None = None,
+    skip_zenz_model_hash: bool = False,
+    require_zenz: bool = False,
 ) -> tuple[Path, Path]:
   if not mozc_zip.is_file():
     raise FileNotFoundError(f"mozc.zip not found: {mozc_zip}")
+  if require_zenz and zenz_runtime_dir is None:
+    raise ValueError("--require-zenz was set, but --zenz-runtime-dir was not provided")
   if not _DEBIAN_REVISION_RE.fullmatch(package_revision):
     raise ValueError(f"Invalid --package-revision: {package_revision!r}")
 
@@ -319,7 +463,22 @@ def build_deb(
     validate_and_normalize_payload(stage_dir)
     add_desktop_and_doc_files(stage_dir, repo_root)
 
-    shlibs = [] if skip_shlibdeps else compute_shlibdeps(stage_dir, resolved_arch)
+    include_zenz = zenz_runtime_dir is not None
+    if zenz_runtime_dir is not None:
+      stage_zenz_runtime(
+          stage_dir=stage_dir,
+          zenz_runtime_dir=zenz_runtime_dir,
+          repo_root=repo_root,
+          skip_model_hash=skip_zenz_model_hash,
+      )
+
+    shlibs = (
+        []
+        if skip_shlibdeps
+        else compute_shlibdeps(
+            stage_dir, resolved_arch, include_zenz=include_zenz
+        )
+    )
     depends = merge_depends(BASE_DEPENDS, shlibs)
     installed_size_kib = compute_installed_size_kib(stage_dir)
     write_debian_metadata(
@@ -379,6 +538,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
       help="Path to src/version.bzl (default: <repo>/src/version.bzl)",
   )
   parser.add_argument(
+      "--zenz-runtime-dir",
+      type=Path,
+      default=None,
+      help=(
+          "Directory containing staged Zenz runtime assets "
+          "(mozc_zenz_launcher, mozc_zenz_scorer, mozc_zenz_guard, "
+          "llama-server, and models/zenz-v3.2-small-Q5_K_M.gguf)."
+      ),
+  )
+  parser.add_argument(
+      "--require-zenz",
+      action="store_true",
+      help="Fail if --zenz-runtime-dir is not provided.",
+  )
+  parser.add_argument(
+      "--skip-zenz-model-hash",
+      action="store_true",
+      help="Skip Zenz GGUF model SHA-256 verification (strictly for unit tests).",
+  )
+  parser.add_argument(
       "--skip-shlibdeps",
       action="store_true",
       help="Skip dpkg-shlibdeps (strictly for unit tests with synthetic files)",
@@ -395,6 +574,9 @@ def main(argv: list[str] | None = None) -> int:
       arch=args.arch,
       version_bzl=args.version_bzl,
       skip_shlibdeps=args.skip_shlibdeps,
+      zenz_runtime_dir=args.zenz_runtime_dir,
+      skip_zenz_model_hash=args.skip_zenz_model_hash,
+      require_zenz=args.require_zenz,
   )
   print(f"Built: {deb_path}")
   print(f"SHA256: {sha_path}")

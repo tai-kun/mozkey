@@ -17,7 +17,7 @@ Debian 13 (Wayland) 向け Mozkey インストーラー / ヘルパー
                              候補ウィンドウの表示方式を切り替えます
                              auto: デフォルト（GNOME Wayland では mozc_renderer を使用）
                              ibus: IBus ネイティブ候補ウィンドウを強制使用
-  --check                    OS・セッション・IBus・Mozkey の状態を診断します（読み取り専用）
+  --check                    OS・セッション・IBus・Mozkey・Zenz ランタイムの状態を診断します（読み取り専用）
   -h, --help                 このヘルプを表示します
 EOF
 }
@@ -102,6 +102,10 @@ do_install() {
   cat <<'EOF'
 
 Mozkey のインストールが完了しました。
+
+[ローカル Zenz LLM 変換補正について]
+- 本パッケージにはローカル Zenz LLM 変換補正ランタイムが含まれており、デフォルトで有効です。
+- ログイン後の初回変換時はモデルの読み込み（ウォームアップ）のため数秒かかる場合があります。
 
 [次の手順 (GNOME Wayland)]
 1. IBus を再起動するか、一度ログアウトして再ログインしてください:
@@ -248,6 +252,57 @@ do_candidate_mode() {
   echo "反映するには 'ibus restart' を実行するか再ログインしてください。"
 }
 
+check_zenz_runtime_status() {
+  echo ""
+  echo "=== Zenz ランタイム状態 ==="
+  local zenz_dir="/usr/lib/mozkey/ZenzRuntime"
+  local zenz_files=(
+    "mozc_zenz_launcher"
+    "mozc_zenz_scorer"
+    "mozc_zenz_guard"
+    "llama-server"
+    "models/zenz-v3.2-small-Q5_K_M.gguf"
+  )
+
+  if [[ -d "${zenz_dir}" ]]; then
+    echo "ZenzRuntime ディレクトリ: 存在 (${zenz_dir})"
+    local missing_count=0
+    local rel
+    for rel in "${zenz_files[@]}"; do
+      if [[ -f "${zenz_dir}/${rel}" && ! -L "${zenz_dir}/${rel}" ]]; then
+        echo "  [OK] ${rel}"
+      else
+        echo "  [不足] ${rel}"
+        missing_count=$((missing_count + 1))
+      fi
+    done
+    if [[ "${missing_count}" -eq 0 ]]; then
+      echo "ZenzRuntime ファイル構成: 正常 (全 5 ファイル確認済み)"
+    else
+      echo "ZenzRuntime ファイル構成: 不完全 (${missing_count} 件不足)"
+    fi
+  else
+    echo "ZenzRuntime ディレクトリ: 未検出 (${zenz_dir})"
+  fi
+
+  local runtime_dir="${XDG_RUNTIME_DIR:-}"
+  if [[ -z "${runtime_dir}" ]]; then
+    echo "XDG_RUNTIME_DIR: <未設定> (警告: mozc_zenz_scorer には mode 0700・自ユーザー所有の XDG_RUNTIME_DIR が必要です)"
+  elif [[ -L "${runtime_dir}" || ! -d "${runtime_dir}" ]]; then
+    echo "XDG_RUNTIME_DIR: ${runtime_dir} (異常: 通常のディレクトリではありません)"
+  else
+    local mode owner current_uid
+    mode="$(stat -c '%a' "${runtime_dir}" 2>/dev/null || echo 'unknown')"
+    owner="$(stat -c '%u' "${runtime_dir}" 2>/dev/null || echo 'unknown')"
+    current_uid="$(id -u)"
+    if [[ "${mode}" == "700" && "${owner}" == "${current_uid}" ]]; then
+      echo "XDG_RUNTIME_DIR: ${runtime_dir} (OK: mode=0700, uid=${owner})"
+    else
+      echo "XDG_RUNTIME_DIR: ${runtime_dir} (警告: mode=${mode}, uid=${owner}, 期待値: mode=700, uid=${current_uid} — mozc_zenz_scorer に必要です)"
+    fi
+  fi
+}
+
 do_check() {
   echo "=== OS / セッション情報 ==="
   if [[ -r /etc/os-release ]]; then
@@ -292,6 +347,8 @@ do_check() {
   else
     echo "ibus: 未インストール"
   fi
+
+  check_zenz_runtime_status
 
   echo ""
   echo "=== ユーザー設定 ==="

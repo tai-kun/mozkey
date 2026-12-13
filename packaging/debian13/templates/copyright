@@ -32,6 +32,23 @@ License: BSD-3-Clause
  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+Files: usr/lib/mozkey/ZenzRuntime/llama-server
+Copyright: The ggml authors (https://github.com/ggml-org/llama.cpp)
+License: Expat
+ Distributed under the MIT License. See the complete license text and
+ third-party attribution in:
+   - /usr/share/doc/mozkey/zenz/llama.cpp-MIT.txt
+   - /usr/share/doc/mozkey/zenz/THIRD_PARTY_NOTICES.md
+
+Files: usr/lib/mozkey/ZenzRuntime/models/zenz-v3.2-small-Q5_K_M.gguf
+Copyright: Miwa-Keita (https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf)
+License: Apache-2.0
+ Distributed under the Apache License, Version 2.0. See the complete
+ license text and upstream attribution in:
+   - /usr/share/doc/mozkey/zenz/Apache-2.0.txt
+   - /usr/share/doc/mozkey/zenz/zenz-v3.2-small-gguf.txt
+   - /usr/share/doc/mozkey/zenz/THIRD_PARTY_NOTICES.md
+
 Comment:
  Complete license texts, third-party notices, and dictionary attribution
  documents are bundled alongside this file in /usr/share/doc/mozkey/:
@@ -39,3 +56,10 @@ Comment:
    - /usr/share/doc/mozkey/THIRD_PARTY_NOTICES.md
    - /usr/share/doc/mozkey/DICTIONARY_NOTICES.md
    - /usr/share/doc/mozkey/SudachiDict-LEGAL.txt
+ .
+ When the Zenz local LLM runtime is bundled, its license texts and
+ third-party notices are installed in /usr/share/doc/mozkey/zenz/:
+   - /usr/share/doc/mozkey/zenz/Apache-2.0.txt
+   - /usr/share/doc/mozkey/zenz/llama.cpp-MIT.txt
+   - /usr/share/doc/mozkey/zenz/zenz-v3.2-small-gguf.txt
+   - /usr/share/doc/mozkey/zenz/THIRD_PARTY_NOTICES.md
