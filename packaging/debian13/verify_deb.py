@@ -32,12 +32,23 @@ REQUIRED_BINARY_PATHS = (
     EXPECTED_IBUS_ENGINE_PATH,
 )
 
-REQUIRED_PACKAGE_PATHS = REQUIRED_BINARY_PATHS + (
-    "/usr/share/ibus/component/mozkey.xml",
-    "/usr/share/ibus-mozkey/product_icon.png",
-    "/usr/share/applications/mozkey-config.desktop",
-    "/usr/share/applications/mozkey-dictionary-tool.desktop",
-    "/usr/share/doc/mozkey/copyright",
+IBUS_SETUP_DESKTOP_PATHS = (
+    "/usr/share/applications/ibus-setup-mozkey-jp.desktop",
+    "/usr/share/applications/ibus-setup-mozkey-on.desktop",
+    "/usr/share/applications/ibus-setup-mozkey-off.desktop",
+)
+EXPECTED_IBUS_SETUP_EXEC = "Exec=/usr/lib/mozkey/mozc_tool --mode=config_dialog"
+
+REQUIRED_PACKAGE_PATHS = (
+    REQUIRED_BINARY_PATHS
+    + (
+        "/usr/share/ibus/component/mozkey.xml",
+        "/usr/share/ibus-mozkey/product_icon.png",
+        "/usr/share/applications/mozkey-config.desktop",
+        "/usr/share/applications/mozkey-dictionary-tool.desktop",
+    )
+    + IBUS_SETUP_DESKTOP_PATHS
+    + ("/usr/share/doc/mozkey/copyright",)
 )
 
 ZENZ_RUNTIME_DIR = "/usr/lib/mozkey/ZenzRuntime"
@@ -410,6 +421,36 @@ def validate_mozkey_xml_file(xml_path: Path) -> None:
     validate_mozkey_xml_text(xml_path.read_text(encoding="utf-8"), str(xml_path))
 
 
+def validate_ibus_setup_desktop_text(
+    desktop_text: str, source_label: str = "ibus-setup-mozkey.desktop"
+) -> None:
+    lines = [line.strip() for line in desktop_text.splitlines()]
+    if "[Desktop Entry]" not in lines:
+        raise VerificationError(
+            f"Missing [Desktop Entry] header in {source_label}"
+        )
+    if EXPECTED_IBUS_SETUP_EXEC not in lines:
+        raise VerificationError(
+            f"Missing required {EXPECTED_IBUS_SETUP_EXEC!r} entry in {source_label}"
+        )
+    if "NoDisplay=true" not in lines:
+        raise VerificationError(
+            f"Missing required 'NoDisplay=true' entry in {source_label}"
+        )
+
+
+def validate_ibus_setup_desktop_files(root_dir: Path = Path("/")) -> None:
+    for rel_path in IBUS_SETUP_DESKTOP_PATHS:
+        desktop_path = root_dir / rel_path.lstrip("/")
+        if not desktop_path.is_file() or desktop_path.is_symlink():
+            raise VerificationError(
+                f"IBus setup desktop file missing or symlink: {desktop_path}"
+            )
+        validate_ibus_setup_desktop_text(
+            desktop_path.read_text(encoding="utf-8"), str(desktop_path)
+        )
+
+
 def is_elf_binary(path: Path) -> bool:
     with path.open("rb") as handle:
         return handle.read(4) == b"\x7fELF"
@@ -567,6 +608,9 @@ def verify_package_mode(
         xml_path = extract_dir / "usr/share/ibus/component/mozkey.xml"
         validate_mozkey_xml_file(xml_path)
         print("[OK] mozkey.xml validated")
+
+        validate_ibus_setup_desktop_files(extract_dir)
+        print("[OK] ibus-setup-mozkey-*.desktop files validated")
 
         if require_zenz:
             extracted_model = extract_dir / ZENZ_MODEL_PATH.lstrip("/")
@@ -1537,6 +1581,9 @@ def verify_installed_mode(
 
     validate_mozkey_xml_file(Path("/usr/share/ibus/component/mozkey.xml"))
     print("[OK] /usr/share/ibus/component/mozkey.xml validated")
+
+    validate_ibus_setup_desktop_files(Path("/"))
+    print("[OK] Installed ibus-setup-mozkey-*.desktop files validated")
 
     uid, gid = _resolve_unprivileged_ids()
     with tempfile.TemporaryDirectory(prefix="mozkey-verify-installed-", dir="/tmp") as tmp:

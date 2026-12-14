@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mozkey Setup
+Name[ja]=Mozkey 設定
+Comment=Configure Mozkey Japanese input method
+Comment[ja]=日本語入力システム Mozkey の設定
+Exec=/usr/lib/mozkey/mozc_tool --mode=config_dialog
+Icon=/usr/share/ibus-mozkey/product_icon.png
+Terminal=false
+NoDisplay=true
+StartupNotify=true

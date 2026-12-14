@@ -32,6 +32,12 @@ REQUIRED_DATA_FILES = (
     "usr/share/ibus-mozkey/product_icon.png",
 )
 
+IBUS_SETUP_DESKTOP_FILES = (
+    "ibus-setup-mozkey-jp.desktop",
+    "ibus-setup-mozkey-on.desktop",
+    "ibus-setup-mozkey-off.desktop",
+)
+
 BUNDLED_LICENSE_DOCS = (
     ("LICENSE", "LICENSE"),
     ("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
@@ -304,6 +310,12 @@ def add_desktop_and_doc_files(stage_dir: Path, repo_root: Path) -> None:
   ):
     dst = apps_dir / desktop_name
     shutil.copyfile(TEMPLATES_DIR / desktop_name, dst)
+    os.chmod(dst, 0o644)
+
+  ibus_setup_template = TEMPLATES_DIR / "ibus-setup-mozkey.desktop"
+  for desktop_name in IBUS_SETUP_DESKTOP_FILES:
+    dst = apps_dir / desktop_name
+    shutil.copyfile(ibus_setup_template, dst)
     os.chmod(dst, 0o644)
 
   doc_dir = stage_dir / "usr/share/doc/mozkey"

@@ -34,6 +34,17 @@ VALID_MOZKEY_XML = """<component>
 </component>
 """
 
+VALID_IBUS_SETUP_DESKTOP = (
+    "[Desktop Entry]\n"
+    "Type=Application\n"
+    "Name=Mozkey Setup\n"
+    "Exec=/usr/lib/mozkey/mozc_tool --mode=config_dialog\n"
+    "Icon=/usr/share/ibus-mozkey/product_icon.png\n"
+    "Terminal=false\n"
+    "NoDisplay=true\n"
+    "StartupNotify=true\n"
+)
+
 VALID_LLAMA_SERVER_BYTES = (
     b"\x7fELFfake-llama-server "
     b"gpt2-small-japanese-char "
@@ -81,6 +92,18 @@ def build_test_deb(
         ),
         "usr/share/applications/mozkey-dictionary-tool.desktop": (
             b"[Desktop Entry]\nName=Mozkey Dictionary\n",
+            0o644,
+        ),
+        "usr/share/applications/ibus-setup-mozkey-jp.desktop": (
+            VALID_IBUS_SETUP_DESKTOP.encode("utf-8"),
+            0o644,
+        ),
+        "usr/share/applications/ibus-setup-mozkey-on.desktop": (
+            VALID_IBUS_SETUP_DESKTOP.encode("utf-8"),
+            0o644,
+        ),
+        "usr/share/applications/ibus-setup-mozkey-off.desktop": (
+            VALID_IBUS_SETUP_DESKTOP.encode("utf-8"),
             0o644,
         ),
         "usr/share/doc/mozkey/copyright": (b"BSD-3-Clause\n", 0o644),
@@ -301,6 +324,84 @@ class TestVerifyDebPackage(unittest.TestCase):
                             no_network_strings_script=self.strings_script,
                             require_elf=False,
                         )
+
+    def test_missing_ibus_setup_desktop_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deb_path = build_test_deb(
+                root,
+                version=f"{self.expected_version}-1~deb13u1",
+                omit_paths={"usr/share/applications/ibus-setup-mozkey-jp.desktop"},
+            )
+            with self.assertRaisesRegex(
+                verify_deb.VerificationError,
+                "ibus-setup-mozkey-jp.desktop",
+            ):
+                verify_deb.verify_package_mode(
+                    deb_path,
+                    sha256_path=None,
+                    expected_version=self.expected_version,
+                    no_network_strings_script=self.strings_script,
+                    require_elf=False,
+                )
+
+    def test_invalid_ibus_setup_desktop_content_rejected(self) -> None:
+        cases = (
+            (
+                "missing Exec",
+                VALID_IBUS_SETUP_DESKTOP.replace(
+                    "Exec=/usr/lib/mozkey/mozc_tool --mode=config_dialog",
+                    "Exec=/usr/bin/false",
+                ),
+                "Exec=/usr/lib/mozkey/mozc_tool --mode=config_dialog",
+            ),
+            (
+                "missing NoDisplay",
+                VALID_IBUS_SETUP_DESKTOP.replace("NoDisplay=true\n", ""),
+                "NoDisplay=true",
+            ),
+        )
+        for label, bad_content, expected_msg in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    deb_path = build_test_deb(
+                        root,
+                        version=f"{self.expected_version}-1~deb13u1",
+                        extra_files={
+                            "usr/share/applications/ibus-setup-mozkey-on.desktop": (
+                                bad_content.encode("utf-8"),
+                                0o644,
+                            )
+                        },
+                    )
+                    with self.assertRaisesRegex(
+                        verify_deb.VerificationError, expected_msg
+                    ):
+                        verify_deb.verify_package_mode(
+                            deb_path,
+                            sha256_path=None,
+                            expected_version=self.expected_version,
+                            no_network_strings_script=self.strings_script,
+                            require_elf=False,
+                        )
+
+    def test_validate_ibus_setup_desktop_files_installed_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apps_dir = root / "usr/share/applications"
+            apps_dir.mkdir(parents=True)
+            for rel_path in verify_deb.IBUS_SETUP_DESKTOP_PATHS:
+                (root / rel_path.lstrip("/")).write_text(
+                    VALID_IBUS_SETUP_DESKTOP, encoding="utf-8"
+                )
+            verify_deb.validate_ibus_setup_desktop_files(root)
+
+            (apps_dir / "ibus-setup-mozkey-jp.desktop").unlink()
+            with self.assertRaisesRegex(
+                verify_deb.VerificationError, "ibus-setup-mozkey-jp.desktop"
+            ):
+                verify_deb.validate_ibus_setup_desktop_files(root)
 
     def test_require_elf_rejects_non_elf_binaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

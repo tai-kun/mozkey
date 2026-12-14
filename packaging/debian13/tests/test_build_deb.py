@@ -237,6 +237,9 @@ class TestBuildDeb(unittest.TestCase):
           "usr/share/icons/mozkey/mozc.png",
           "usr/share/applications/mozkey-config.desktop",
           "usr/share/applications/mozkey-dictionary-tool.desktop",
+          "usr/share/applications/ibus-setup-mozkey-jp.desktop",
+          "usr/share/applications/ibus-setup-mozkey-on.desktop",
+          "usr/share/applications/ibus-setup-mozkey-off.desktop",
           "usr/share/doc/mozkey/copyright",
           "usr/share/doc/mozkey/LICENSE",
           "usr/share/doc/mozkey/THIRD_PARTY_NOTICES.md",
@@ -249,6 +252,20 @@ class TestBuildDeb(unittest.TestCase):
             "-rw-r--r--",
             f"Missing or wrong mode for {rel_file}",
         )
+
+      extract_dir = tmp_path / "extracted"
+      subprocess.run(
+          ["dpkg-deb", "-x", str(deb_path), str(extract_dir)], check=True
+      )
+      for desktop_name in build_deb.IBUS_SETUP_DESKTOP_FILES:
+        desktop_text = (
+            extract_dir / "usr/share/applications" / desktop_name
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "Exec=/usr/lib/mozkey/mozc_tool --mode=config_dialog", desktop_text
+        )
+        self.assertIn("NoDisplay=true", desktop_text)
+        self.assertIn("StartupNotify=true", desktop_text)
 
   def test_build_deb_with_zenz_runtime_verifies_paths_modes_and_licenses(
       self,
