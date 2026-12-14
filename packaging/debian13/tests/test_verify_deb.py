@@ -700,5 +700,151 @@ class TestVerifyDebPackage(unittest.TestCase):
             )
 
 
+    def test_collect_zenz_processes_delegates_to_uid_subprocess(self) -> None:
+        fake_payload = json.dumps(
+            {
+                "matched_pids": {
+                    "201": verify_deb.ZENZ_SCORER_PATH,
+                    "202": verify_deb.ZENZ_GUARD_PATH,
+                    "203": verify_deb.ZENZ_LLAMA_SERVER_PATH,
+                },
+                "llama_inodes": ["10001"],
+                "all_zenz_inodes": ["10001", "10002"],
+            }
+        )
+        fake_result = subprocess.CompletedProcess(
+            args=[sys.executable, "-c", "..."],
+            returncode=0,
+            stdout=fake_payload,
+            stderr="",
+        )
+        with (
+            mock.patch.object(verify_deb.os, "geteuid", return_value=0),
+            mock.patch.object(
+                verify_deb.subprocess, "run", return_value=fake_result
+            ) as mock_run,
+        ):
+            matched_pids, llama_inodes, all_zenz_inodes = (
+                verify_deb._collect_zenz_processes_and_inodes(
+                    100, uid=65534, gid=65534
+                )
+            )
+
+        mock_run.assert_called_once()
+        call_args, call_kwargs = mock_run.call_args
+        self.assertEqual(call_args[0][0], sys.executable)
+        self.assertEqual(call_args[0][1], "-c")
+        self.assertEqual(call_args[0][3], "100")
+        self.assertEqual(call_kwargs["user"], 65534)
+        self.assertEqual(call_kwargs["group"], 65534)
+        self.assertEqual(
+            matched_pids,
+            {
+                201: verify_deb.ZENZ_SCORER_PATH,
+                202: verify_deb.ZENZ_GUARD_PATH,
+                203: verify_deb.ZENZ_LLAMA_SERVER_PATH,
+            },
+        )
+        self.assertEqual(llama_inodes, {"10001"})
+        self.assertEqual(all_zenz_inodes, {"10001", "10002"})
+
+    def test_find_surviving_zenz_pids_delegates_to_uid_subprocess(self) -> None:
+        tracked = {
+            201: verify_deb.ZENZ_SCORER_PATH,
+            203: verify_deb.ZENZ_LLAMA_SERVER_PATH,
+        }
+        fake_result = subprocess.CompletedProcess(
+            args=[sys.executable, "-c", "..."],
+            returncode=0,
+            stdout=json.dumps({"203": verify_deb.ZENZ_LLAMA_SERVER_PATH}),
+            stderr="",
+        )
+        with (
+            mock.patch.object(verify_deb.os, "geteuid", return_value=0),
+            mock.patch.object(
+                verify_deb.subprocess, "run", return_value=fake_result
+            ) as mock_run,
+        ):
+            surviving = verify_deb._find_surviving_zenz_pids(
+                tracked, uid=65534, gid=65534
+            )
+
+        mock_run.assert_called_once()
+        call_args, call_kwargs = mock_run.call_args
+        self.assertEqual(call_args[0][0], sys.executable)
+        self.assertEqual(call_args[0][1], "-c")
+        self.assertEqual(
+            json.loads(call_args[0][3]),
+            {
+                "201": verify_deb.ZENZ_SCORER_PATH,
+                "203": verify_deb.ZENZ_LLAMA_SERVER_PATH,
+            },
+        )
+        self.assertEqual(call_kwargs["user"], 65534)
+        self.assertEqual(call_kwargs["group"], 65534)
+        self.assertEqual(surviving, {203: verify_deb.ZENZ_LLAMA_SERVER_PATH})
+
+    def test_find_surviving_zenz_pids_in_process_and_permission_fallback(self) -> None:
+        self_pid = os.getpid()
+        self_exe = os.readlink(f"/proc/{self_pid}/exe")
+        with mock.patch.object(verify_deb.subprocess, "run") as mock_run:
+            surviving = verify_deb._find_surviving_zenz_pids(
+                {self_pid: self_exe, 99999999: verify_deb.ZENZ_LLAMA_SERVER_PATH},
+                uid=os.geteuid(),
+                gid=os.getegid(),
+            )
+        mock_run.assert_not_called()
+        self.assertEqual(surviving, {self_pid: self_exe})
+
+        # PermissionError on /proc/<pid>/exe must fall back to cmdline/stat, not report exited.
+        with mock.patch.object(
+            verify_deb.os, "readlink", side_effect=PermissionError("EACCES")
+        ):
+            self.assertTrue(verify_deb._pid_matches_exe(self_pid, sys.executable))
+            self.assertFalse(
+                verify_deb._pid_matches_exe(self_pid, verify_deb.ZENZ_LLAMA_SERVER_PATH)
+            )
+
+    def test_proc_helper_scripts_execute_cleanly(self) -> None:
+        self_pid = os.getpid()
+        self_exe = os.readlink(f"/proc/{self_pid}/exe")
+
+        collect_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                verify_deb._PROC_COLLECT_SCRIPT,
+                str(self_pid),
+                verify_deb.ZENZ_SCORER_PATH,
+                verify_deb.ZENZ_GUARD_PATH,
+                verify_deb.ZENZ_LLAMA_SERVER_PATH,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(collect_proc.returncode, 0, collect_proc.stderr)
+        collect_data = json.loads(collect_proc.stdout)
+        self.assertIn("matched_pids", collect_data)
+        self.assertIn("llama_inodes", collect_data)
+        self.assertIn("all_zenz_inodes", collect_data)
+
+        surviving_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                verify_deb._PROC_SURVIVING_SCRIPT,
+                json.dumps({str(self_pid): self_exe, "99999999": verify_deb.ZENZ_LLAMA_SERVER_PATH}),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(surviving_proc.returncode, 0, surviving_proc.stderr)
+        self.assertEqual(json.loads(surviving_proc.stdout), {str(self_pid): self_exe})
+
+
 if __name__ == "__main__":
     unittest.main()

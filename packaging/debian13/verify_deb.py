@@ -860,9 +860,186 @@ def audit_zenz_tcp_sockets(
     return sorted(set(llama_listen_ports))
 
 
+_PROC_COLLECT_SCRIPT = r"""
+import json, os, re, sys
+from pathlib import Path
+
+root_pid = int(sys.argv[1])
+scorer_path, guard_path, llama_path = sys.argv[2], sys.argv[3], sys.argv[4]
+target_exes = {scorer_path, guard_path, llama_path}
+socket_re = re.compile(r"^socket:\[(\d+)\]$")
+
+ppid_map = {}
+exe_map = {}
+for entry in Path("/proc").iterdir():
+    if not entry.name.isdigit():
+        continue
+    pid = int(entry.name)
+    try:
+        status_text = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        continue
+    for line in status_text.splitlines():
+        if line.startswith("PPid:"):
+            try:
+                ppid_map[pid] = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+            break
+    try:
+        exe_map[pid] = os.readlink(entry / "exe")
+    except OSError:
+        continue
+
+def is_descendant(pid):
+    current = pid
+    seen = set()
+    while current > 1 and current not in seen:
+        if current == root_pid:
+            return True
+        seen.add(current)
+        current = ppid_map.get(current, 0)
+    return False
+
+matched_pids = {}
+for pid, exe in exe_map.items():
+    if exe in target_exes and is_descendant(pid):
+        matched_pids[pid] = exe
+
+if not any(exe == llama_path for exe in matched_pids.values()):
+    for pid, exe in exe_map.items():
+        if exe in target_exes:
+            matched_pids[pid] = exe
+
+llama_inodes = set()
+all_zenz_inodes = set()
+for pid, exe in matched_pids.items():
+    fd_dir = Path("/proc") / str(pid) / "fd"
+    try:
+        fds = list(fd_dir.iterdir())
+    except OSError:
+        continue
+    for fd_link in fds:
+        try:
+            target = os.readlink(fd_link)
+        except OSError:
+            continue
+        match = socket_re.match(target)
+        if not match:
+            continue
+        inode = match.group(1)
+        all_zenz_inodes.add(inode)
+        if exe == llama_path:
+            llama_inodes.add(inode)
+
+print(json.dumps({
+    "matched_pids": {str(k): v for k, v in matched_pids.items()},
+    "llama_inodes": sorted(llama_inodes),
+    "all_zenz_inodes": sorted(all_zenz_inodes),
+}))
+"""
+
+_PROC_SURVIVING_SCRIPT = r"""
+import json, os, sys
+from pathlib import Path
+
+tracked = json.loads(sys.argv[1])
+surviving = {}
+
+for pid_str, expected_exe in tracked.items():
+    proc_dir = Path("/proc") / pid_str
+    if not proc_dir.exists():
+        continue
+    try:
+        if os.readlink(proc_dir / "exe") == expected_exe:
+            surviving[pid_str] = expected_exe
+        continue
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    except PermissionError:
+        pass
+    except OSError:
+        if not proc_dir.exists():
+            continue
+
+    expected_name = Path(expected_exe).name
+    try:
+        raw_cmdline = (proc_dir / "cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    except OSError:
+        raw_cmdline = b""
+
+    if raw_cmdline:
+        argv0 = raw_cmdline.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        if argv0 == expected_exe or Path(argv0).name == expected_name:
+            surviving[pid_str] = expected_exe
+        continue
+
+    try:
+        stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    except PermissionError:
+        surviving[pid_str] = expected_exe
+        continue
+    except OSError:
+        continue
+
+    lparen = stat_text.find("(")
+    rparen = stat_text.rfind(")")
+    if lparen != -1 and rparen > lparen:
+        comm = stat_text[lparen + 1 : rparen]
+        rest = stat_text[rparen + 1 :].lstrip()
+        state = rest[:1]
+        if state != "Z" and comm == expected_name[:15]:
+            surviving[pid_str] = expected_exe
+
+print(json.dumps(surviving))
+"""
+
+
 def _collect_zenz_processes_and_inodes(
     root_pid: int,
+    uid: int | None = None,
+    gid: int | None = None,
 ) -> tuple[dict[int, str], set[str], set[str]]:
+    # Without CAP_SYS_PTRACE (e.g. root in containers), reading /proc/<pid>/{exe,fd}
+    # for another UID fails with EACCES; scan from a helper running as that UID.
+    if uid is not None and os.geteuid() != uid:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _PROC_COLLECT_SCRIPT,
+                str(root_pid),
+                ZENZ_SCORER_PATH,
+                ZENZ_GUARD_PATH,
+                ZENZ_LLAMA_SERVER_PATH,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            user=uid,
+            group=gid,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise VerificationError(
+                f"Failed to inspect Zenz processes as uid={uid} (rc={proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()}"
+            )
+        try:
+            data = json.loads(proc.stdout)
+            matched_pids = {int(pid): str(exe) for pid, exe in data["matched_pids"].items()}
+            llama_inodes = {str(inode) for inode in data["llama_inodes"]}
+            all_zenz_inodes = {str(inode) for inode in data["all_zenz_inodes"]}
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise VerificationError(
+                f"Invalid JSON from Zenz process inspection helper: {exc}"
+            ) from exc
+        return matched_pids, llama_inodes, all_zenz_inodes
+
     target_exes = {ZENZ_SCORER_PATH, ZENZ_GUARD_PATH, ZENZ_LLAMA_SERVER_PATH}
     ppid_map: dict[int, int] = {}
     exe_map: dict[int, str] = {}
@@ -937,10 +1114,83 @@ def _pid_matches_exe(pid: int, expected_exe: str) -> bool:
     if not proc_dir.exists():
         return False
     try:
-        actual_exe = os.readlink(proc_dir / "exe")
+        return os.readlink(proc_dir / "exe") == expected_exe
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        if not proc_dir.exists():
+            return False
+
+    expected_name = Path(expected_exe).name
+    try:
+        raw_cmdline = (proc_dir / "cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        raw_cmdline = b""
+
+    if raw_cmdline:
+        argv0 = raw_cmdline.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        return argv0 == expected_exe or Path(argv0).name == expected_name
+
+    try:
+        stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except PermissionError:
+        # Fail closed when procfs denies inspection so orphans are not missed.
+        return True
     except OSError:
         return False
-    return actual_exe == expected_exe
+
+    lparen = stat_text.find("(")
+    rparen = stat_text.rfind(")")
+    if lparen != -1 and rparen > lparen:
+        comm = stat_text[lparen + 1 : rparen]
+        rest = stat_text[rparen + 1 :].lstrip()
+        state = rest[:1]
+        return state != "Z" and comm == expected_name[:15]
+    return False
+
+
+def _find_surviving_zenz_pids(
+    tracked_pids: dict[int, str],
+    uid: int | None = None,
+    gid: int | None = None,
+) -> dict[int, str]:
+    if not tracked_pids:
+        return {}
+    if uid is not None and os.geteuid() != uid:
+        payload = json.dumps({str(pid): exe for pid, exe in tracked_pids.items()})
+        proc = subprocess.run(
+            [sys.executable, "-c", _PROC_SURVIVING_SCRIPT, payload],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            user=uid,
+            group=gid,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise VerificationError(
+                f"Failed to check surviving Zenz processes as uid={uid} "
+                f"(rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+            )
+        try:
+            data = json.loads(proc.stdout)
+            return {int(pid): str(exe) for pid, exe in data.items()}
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise VerificationError(
+                f"Invalid JSON from Zenz teardown helper: {exc}"
+            ) from exc
+
+    return {
+        pid: exe
+        for pid, exe in tracked_pids.items()
+        if _pid_matches_exe(pid, exe)
+    }
 
 
 def _smoke_test_zenz_runtime(
@@ -1044,7 +1294,7 @@ def _smoke_test_zenz_runtime(
 
         # Loopback-only socket audit while llama-server is alive (SEC-011, SEC-012).
         found_pids, llama_inodes, all_zenz_inodes = _collect_zenz_processes_and_inodes(
-            helper_proc.pid
+            helper_proc.pid, uid=uid, gid=gid
         )
         tracked_pids.update(found_pids)
         llama_pids = [
@@ -1091,11 +1341,7 @@ def _smoke_test_zenz_runtime(
         teardown_deadline = time.monotonic() + 10.0
         surviving: dict[int, str] = {}
         while time.monotonic() < teardown_deadline:
-            surviving = {
-                pid: exe
-                for pid, exe in tracked_pids.items()
-                if _pid_matches_exe(pid, exe)
-            }
+            surviving = _find_surviving_zenz_pids(tracked_pids, uid=uid, gid=gid)
             if not surviving:
                 break
             time.sleep(0.2)
@@ -1113,8 +1359,14 @@ def _smoke_test_zenz_runtime(
                 helper_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
-        for pid, exe in tracked_pids.items():
-            if _pid_matches_exe(pid, exe):
+        if tracked_pids:
+            try:
+                surviving_cleanup = _find_surviving_zenz_pids(
+                    tracked_pids, uid=uid, gid=gid
+                )
+            except VerificationError:
+                surviving_cleanup = {}
+            for pid in surviving_cleanup:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
